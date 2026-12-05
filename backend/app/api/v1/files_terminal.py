@@ -1,5 +1,7 @@
+import asyncio
 from pathlib import PurePosixPath
 from typing import Optional
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, Header, Query, UploadFile, WebSocket
 from fastapi.responses import StreamingResponse
@@ -22,6 +24,55 @@ from app.services.monitor import build_runtime_connection
 from app.services.terminal_bridge import bridge_terminal_websocket
 
 router = APIRouter(prefix="/api/v1", tags=["files-terminal"])
+
+_UPLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MiB incremental read buffer
+
+
+def _sanitize_filename(raw_name: Optional[str], fallback: str = "download.bin") -> str:
+    cleaned = (raw_name or "").replace("\\", "/")
+    cleaned = "".join(ch for ch in cleaned if ord(ch) >= 32 and ord(ch) != 127)
+    name = PurePosixPath(cleaned).name
+    if not name or name in (".", ".."):
+        return fallback
+    return name
+
+
+def build_content_disposition(path: str) -> str:
+    """Builds an RFC 5987 ASCII-safe Content-Disposition header supporting UTF-8 filenames."""
+    name = _sanitize_filename(path, fallback="download.bin")
+    ascii_chars = []
+    for ch in name:
+        code = ord(ch)
+        if 32 <= code <= 126 and ch not in ('"', "\\", ";"):
+            ascii_chars.append(ch)
+        else:
+            ascii_chars.append("_")
+    ascii_name = "".join(ascii_chars).strip(" .")
+    if not ascii_name or set(ascii_name) <= {"_", "."}:
+        suffix = PurePosixPath(name).suffix
+        safe_suffix = "".join(ch for ch in suffix if 33 <= ord(ch) <= 126 and ch not in ('"', "\\", ";"))
+        ascii_name = f"download{safe_suffix or '.bin'}"
+    utf8_encoded = quote(name, safe="")
+    return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{utf8_encoded}'
+
+
+async def _read_upload_bounded(file: UploadFile, max_bytes: int) -> bytes:
+    buf = bytearray()
+    try:
+        while True:
+            chunk = await file.read(_UPLOAD_CHUNK_SIZE)
+            if not chunk:
+                break
+            if len(buf) + len(chunk) > max_bytes:
+                raise ColabAPIError(
+                    f"Uploaded file exceeds maximum allowed size ({max_bytes // (1024 * 1024)} MB).",
+                    status_code=413,
+                    reason="FILE_TOO_LARGE",
+                )
+            buf.extend(chunk)
+    finally:
+        await file.close()
+    return bytes(buf)
 
 
 class MkdirIn(BaseModel):
@@ -74,10 +125,13 @@ async def upload_runtime_file(
     rt = _get_ready_runtime(session, runtime_id)
     jupyter = registry.get_jupyter(rt.provider_mode)
     conn = build_runtime_connection(rt)
-    filename = PurePosixPath(file.filename or "upload.bin").name
+    filename = _sanitize_filename(file.filename, fallback="upload.bin")
     clean_dir = directory.strip().strip("/") or "content"
+    if "\\" in clean_dir or any(seg == ".." for seg in clean_dir.split("/")):
+        raise ColabAPIError("Invalid upload directory path.", status_code=400, reason="INVALID_PATH")
     target_path = f"{clean_dir}/{filename}"
-    data = await file.read()
+    max_bytes = max(1, get_settings().max_upload_size_mb) * 1024 * 1024
+    data = await _read_upload_bounded(file, max_bytes)
     await jupyter.upload_file(conn, target_path, data)
     return {"status": "uploaded", "path": target_path, "size": len(data)}
 
@@ -108,9 +162,19 @@ async def download_runtime_file(
     jupyter = registry.get_jupyter(rt.provider_mode)
     conn = build_runtime_connection(rt)
     status_code, headers, stream = await jupyter.download_file_stream(conn, path, range_header=range_header)
-    filename = PurePosixPath(path).name
-    headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    headers["Content-Disposition"] = build_content_disposition(path)
     return StreamingResponse(stream, status_code=status_code, headers=headers)
+
+
+def _auth_ws_and_load_runtime(websocket: WebSocket, runtime_id: str) -> tuple[Optional[User], Optional[RuntimeRecord]]:
+    with Session(get_engine()) as session:
+        user = authenticate_websocket_user(websocket, session, min_role="operator")
+        if not user:
+            return None, None
+        rt = session.get(RuntimeRecord, runtime_id)
+        if rt is not None:
+            session.expunge(rt)
+        return user, rt
 
 
 @router.websocket("/runtimes/{runtime_id}/terminal")
@@ -118,12 +182,10 @@ async def runtime_terminal_ws(websocket: WebSocket, runtime_id: str):
     if not is_allowed_websocket_origin(websocket):
         await websocket.close(code=4403, reason="Forbidden WebSocket origin")
         return
-    with Session(get_engine()) as session:
-        user = authenticate_websocket_user(websocket, session, min_role="operator")
-        if not user:
-            await websocket.close(code=4403, reason="Unauthorized or insufficient role (operator required)")
-            return
-        rt = session.get(RuntimeRecord, runtime_id)
+    user, rt = await asyncio.to_thread(_auth_ws_and_load_runtime, websocket, runtime_id)
+    if not user:
+        await websocket.close(code=4403, reason="Unauthorized or insufficient role (operator required)")
+        return
     if not rt or rt.status != "READY":
         await websocket.close(code=4404, reason="Runtime not ready")
         return

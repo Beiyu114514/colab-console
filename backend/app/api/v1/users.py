@@ -63,7 +63,7 @@ def _client_ip(request: Request) -> str:
 
 
 @router.get("/auth/status", response_model=ConsoleAuthStatusOut)
-async def console_auth_status(
+def console_auth_status(
     user: User | None = Depends(get_optional_user),
     session: Session = Depends(get_session),
 ) -> ConsoleAuthStatusOut:
@@ -76,7 +76,7 @@ async def console_auth_status(
 
 
 @router.post("/auth/setup", response_model=LoginOut)
-async def setup_initial_admin(
+def setup_initial_admin(
     body: SetupAdminIn,
     request: Request,
     response: Response,
@@ -115,7 +115,7 @@ async def setup_initial_admin(
 
 
 @router.post("/auth/login", response_model=LoginOut)
-async def login(
+def login(
     body: LoginIn,
     request: Request,
     response: Response,
@@ -155,7 +155,7 @@ async def login(
 
 
 @router.post("/auth/logout")
-async def logout_console(
+def logout_console(
     request: Request,
     response: Response,
     session: Session = Depends(get_session),
@@ -173,7 +173,7 @@ async def logout_console(
 
 
 @router.post("/auth/change-password")
-async def change_own_password(
+def change_own_password(
     body: ChangePasswordIn,
     request: Request,
     response: Response,
@@ -205,7 +205,7 @@ async def change_own_password(
 
 
 @router.get("", response_model=list[UserOut])
-async def list_users(
+def list_users(
     _admin: User = Depends(require_admin),
     session: Session = Depends(get_session),
 ) -> list[UserOut]:
@@ -214,7 +214,7 @@ async def list_users(
 
 
 @router.post("", response_model=UserOut)
-async def create_user(
+def create_user(
     body: UserCreateIn,
     admin: User = Depends(require_admin),
     session: Session = Depends(get_session),
@@ -238,7 +238,7 @@ async def create_user(
 
 
 @router.patch("/{user_id}", response_model=UserOut)
-async def update_user(
+def update_user(
     user_id: str,
     body: UserUpdateIn,
     admin: User = Depends(require_admin),
@@ -287,7 +287,7 @@ async def update_user(
 
 
 @router.delete("/{user_id}")
-async def delete_user(
+def delete_user(
     user_id: str,
     admin: User = Depends(require_admin),
     session: Session = Depends(get_session),

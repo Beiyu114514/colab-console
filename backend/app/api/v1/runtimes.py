@@ -61,7 +61,7 @@ async def list_specs(
 
 
 @router.get("/runtimes", response_model=list[RuntimeOut])
-async def list_runtimes(
+def list_runtimes(
     _user: User = Depends(require_viewer),
     session: Session = Depends(get_session),
 ) -> list[RuntimeOut]:
@@ -97,7 +97,7 @@ async def create_runtime(
 
 
 @router.get("/runtimes/{runtime_id}", response_model=RuntimeOut)
-async def get_runtime(
+def get_runtime(
     runtime_id: str,
     _user: User = Depends(require_viewer),
     session: Session = Depends(get_session),
@@ -161,7 +161,7 @@ async def trigger_runtime_sample(
 
 
 @router.get("/runtimes/{runtime_id}/metrics", response_model=list[LatestMetricOut])
-async def get_runtime_metrics(
+def get_runtime_metrics(
     runtime_id: str,
     minutes: int = Query(default=60, ge=1, le=10080),
     limit: int = Query(default=180, ge=1, le=1000),

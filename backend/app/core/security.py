@@ -1,8 +1,11 @@
+import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import os
+import re
 import secrets
+import threading
 import time
 from typing import Optional
 
@@ -25,6 +28,9 @@ _SCRYPT_N = 16384
 _SCRYPT_R = 8
 _SCRYPT_P = 1
 _SCRYPT_DKLEN = 32
+
+
+_USERNAME_RE = re.compile(r"^[a-z0-9._-]+$")
 
 
 def hash_password(password: str) -> str:
@@ -60,6 +66,14 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return False
 
 
+async def hash_password_async(password: str) -> str:
+    return await asyncio.to_thread(hash_password, password)
+
+
+async def verify_password_async(password: str, stored_hash: str) -> bool:
+    return await asyncio.to_thread(verify_password, password, stored_hash)
+
+
 def generate_session_token() -> str:
     return secrets.token_urlsafe(36)
 
@@ -69,10 +83,11 @@ def hash_token(raw_token: str) -> str:
 
 
 class LoginRateLimiter:
-    """Bounded in-memory brute-force guard keyed by (ip, username) and per-IP spray bucket."""
+    """Thread-safe bounded in-memory brute-force guard keyed by (ip, username) and per-IP spray bucket."""
 
     def __init__(self) -> None:
         self._failures: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
 
     def _prune(self, key: str, window_seconds: int, now: Optional[float] = None) -> list[float]:
         cur = time.monotonic() if now is None else now
@@ -109,19 +124,20 @@ class LoginRateLimiter:
         window = settings.login_lockout_seconds
         user_key = f"user:{ip}:{username.lower()}"
         ip_key = f"ip:{ip}"
-
-        user_attempts = self._prune(user_key, window, now=now)
-        if len(user_attempts) >= settings.login_max_attempts:
-            remaining = int(window - (now - user_attempts[0]))
-            return max(1, remaining)
-
         ip_limit = max(settings.login_max_attempts * 4, 20)
-        ip_attempts = self._prune(ip_key, window, now=now)
-        if len(ip_attempts) >= ip_limit:
-            remaining = int(window - (now - ip_attempts[0]))
-            return max(1, remaining)
 
-        return None
+        with self._lock:
+            user_attempts = self._prune(user_key, window, now=now)
+            if len(user_attempts) >= settings.login_max_attempts:
+                remaining = int(window - (now - user_attempts[0]))
+                return max(1, remaining)
+
+            ip_attempts = self._prune(ip_key, window, now=now)
+            if len(ip_attempts) >= ip_limit:
+                remaining = int(window - (now - ip_attempts[0]))
+                return max(1, remaining)
+
+            return None
 
     def record_failure(self, ip: str, username: str) -> None:
         settings = get_settings()
@@ -129,18 +145,21 @@ class LoginRateLimiter:
         window = settings.login_lockout_seconds
         max_keys = max(16, settings.login_rate_limit_max_keys)
 
-        for key in (f"user:{ip}:{username.lower()}", f"ip:{ip}"):
-            if key not in self._failures:
-                self._enforce_capacity(window, max_keys, now=now)
-            kept = self._prune(key, window, now=now)
-            kept.append(now)
-            self._failures[key] = kept
+        with self._lock:
+            for key in (f"user:{ip}:{username.lower()}", f"ip:{ip}"):
+                if key not in self._failures:
+                    self._enforce_capacity(window, max_keys, now=now)
+                kept = self._prune(key, window, now=now)
+                kept.append(now)
+                self._failures[key] = kept
 
     def reset(self, ip: str, username: str) -> None:
-        self._failures.pop(f"user:{ip}:{username.lower()}", None)
+        with self._lock:
+            self._failures.pop(f"user:{ip}:{username.lower()}", None)
 
     def clear_all(self) -> None:
-        self._failures.clear()
+        with self._lock:
+            self._failures.clear()
 
 
 login_rate_limiter = LoginRateLimiter()
@@ -212,7 +231,13 @@ def set_session_cookie(response: Response, raw_token: str) -> None:
 
 def clear_session_cookie(response: Response) -> None:
     settings = get_settings()
-    response.delete_cookie(key=settings.session_cookie_name, path="/")
+    response.delete_cookie(
+        key=settings.session_cookie_name,
+        path="/",
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite=settings.cookie_samesite,
+    )
 
 
 def extract_token_from_request(request: Request) -> Optional[str]:
@@ -225,9 +250,6 @@ def extract_token_from_request(request: Request) -> Optional[str]:
     cookie_tok = request.cookies.get(settings.session_cookie_name)
     if cookie_tok:
         return cookie_tok
-    query_tok = request.query_params.get("token")
-    if query_tok:
-        return query_tok
     return None
 
 
@@ -318,8 +340,6 @@ def authenticate_websocket_user(
         raw_token = auth_header[7:].strip()
     if not raw_token:
         raw_token = websocket.cookies.get(settings.session_cookie_name)
-    if not raw_token:
-        raw_token = websocket.query_params.get("token")
 
     user = resolve_user_by_token(session, raw_token)
     if not user:
@@ -330,15 +350,35 @@ def authenticate_websocket_user(
 
 
 def bootstrap_initial_admin(session: Session) -> Optional[User]:
-    """Creates an initial admin account from .env if users table is empty."""
+    """Creates an initial admin account from .env if users table is empty.
+
+    Fails fast on partial or invalid INITIAL_ADMIN_* configuration so a misconfigured
+    deployment never boots silently with /api/v1/users/auth/setup exposed publicly.
+    """
     existing = session.exec(select(User)).first()
     if existing:
         return None
     settings = get_settings()
-    username = settings.initial_admin_username.strip()
+    raw_username = settings.initial_admin_username.strip()
     password = settings.initial_admin_password
-    if not username or len(password) < 8:
+    if not raw_username and not password:
         return None
+
+    username = raw_username.lower()
+    if not username or not password:
+        raise ValueError(
+            "Both INITIAL_ADMIN_USERNAME and INITIAL_ADMIN_PASSWORD must be set together "
+            "to bootstrap the initial administrator."
+        )
+    if not (3 <= len(username) <= 64) or not _USERNAME_RE.match(username):
+        raise ValueError(
+            "Invalid INITIAL_ADMIN_USERNAME: must be 3-64 characters matching [a-zA-Z0-9._-]."
+        )
+    if not (8 <= len(password) <= 128):
+        raise ValueError(
+            "Invalid INITIAL_ADMIN_PASSWORD: length must be between 8 and 128 characters."
+        )
+
     admin = User(
         username=username,
         display_name="Administrator",

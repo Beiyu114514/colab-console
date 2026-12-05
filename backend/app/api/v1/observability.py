@@ -4,6 +4,7 @@ import json
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel
+from sqlalchemy import update
 from sqlmodel import Session, select
 from sse_starlette.sse import EventSourceResponse
 
@@ -14,6 +15,7 @@ from app.models.entities import AlertEvent, AlertRule, Deployment, MetricSample,
 from app.models.schemas import AlertEventOut, AlertRuleCreateIn, AlertRuleOut, DashboardSummaryOut
 from app.providers.base import ColabAPIError
 from app.providers.registry import registry
+from app.services.alert_service import validate_webhook_url
 
 router = APIRouter(prefix="/api/v1", tags=["observability"])
 
@@ -25,7 +27,7 @@ class AlertRuleToggleIn(BaseModel):
 
 
 @router.get("/dashboard/summary", response_model=DashboardSummaryOut)
-async def get_dashboard_summary(
+def get_dashboard_summary(
     _user: User = Depends(require_viewer),
     session: Session = Depends(get_session),
 ) -> DashboardSummaryOut:
@@ -75,7 +77,7 @@ async def get_dashboard_summary(
 
 
 @router.get("/alerts/rules", response_model=list[AlertRuleOut])
-async def list_alert_rules(
+def list_alert_rules(
     _user: User = Depends(require_viewer),
     session: Session = Depends(get_session),
 ) -> list[AlertRuleOut]:
@@ -84,16 +86,17 @@ async def list_alert_rules(
 
 
 @router.post("/alerts/rules", response_model=AlertRuleOut)
-async def create_alert_rule(
+def create_alert_rule(
     body: AlertRuleCreateIn,
     _admin: User = Depends(require_admin),
     session: Session = Depends(get_session),
 ) -> AlertRuleOut:
+    webhook_url = validate_webhook_url(body.webhook_url)
     rule = AlertRule(
         name=body.name.strip(),
         rule_type=body.rule_type,
         threshold=body.threshold,
-        webhook_url=body.webhook_url.strip(),
+        webhook_url=webhook_url,
         enabled=body.enabled,
     )
     session.add(rule)
@@ -103,7 +106,7 @@ async def create_alert_rule(
 
 
 @router.patch("/alerts/rules/{rule_id}", response_model=AlertRuleOut)
-async def update_alert_rule(
+def update_alert_rule(
     rule_id: str,
     body: AlertRuleToggleIn,
     _admin: User = Depends(require_admin),
@@ -116,7 +119,7 @@ async def update_alert_rule(
     if body.threshold is not None:
         rule.threshold = body.threshold
     if body.webhook_url is not None:
-        rule.webhook_url = body.webhook_url.strip()
+        rule.webhook_url = validate_webhook_url(body.webhook_url)
     session.add(rule)
     session.commit()
     session.refresh(rule)
@@ -124,7 +127,7 @@ async def update_alert_rule(
 
 
 @router.delete("/alerts/rules/{rule_id}")
-async def delete_alert_rule(
+def delete_alert_rule(
     rule_id: str,
     _admin: User = Depends(require_admin),
     session: Session = Depends(get_session),
@@ -132,13 +135,19 @@ async def delete_alert_rule(
     rule = session.get(AlertRule, rule_id)
     if not rule:
         raise ColabAPIError("Alert rule not found", status_code=404)
+    # Detach referencing AlertEvents explicitly so existing SQLite DBs with FK enforcement never 500
+    session.exec(
+        update(AlertEvent)
+        .where(AlertEvent.rule_id == rule_id)
+        .values(rule_id=None)
+    )
     session.delete(rule)
     session.commit()
     return {"status": "deleted", "rule_id": rule_id}
 
 
 @router.get("/alerts/events", response_model=list[AlertEventOut])
-async def list_alert_events(
+def list_alert_events(
     limit: int = Query(default=50, ge=1, le=200),
     _user: User = Depends(require_viewer),
     session: Session = Depends(get_session),

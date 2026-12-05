@@ -13,7 +13,7 @@ import {
   Search,
   Square,
 } from "lucide-react";
-import { api, sseUrl } from "@/lib/api";
+import { api, safeExternalHttpUrl, sseUrl } from "@/lib/api";
 import type { DeploymentItem, MetricSample, ProjectItem } from "@/lib/types";
 import { useAuth } from "@/components/AuthProvider";
 import { MetricChart } from "@/components/MetricChart";
@@ -63,6 +63,7 @@ export default function ProjectDetailPage() {
   }, [load]);
 
   const activeDep = deployments.find((d) => d.id === selectedDepId) || null;
+  const activeDepSafeUrl = safeExternalHttpUrl(activeDep?.public_url);
 
   // Live SSE log streaming for selected deployment
   useEffect(() => {
@@ -264,19 +265,19 @@ export default function ProjectDetailPage() {
           <div>
             <div className="text-slate-500">服务访问 / 健康</div>
             <div className="mt-1.5 flex items-center gap-2">
-              {activeDep.public_url ? (
+              {activeDepSafeUrl ? (
                 <>
                   <a
-                    href={activeDep.public_url}
+                    href={activeDepSafeUrl}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="inline-flex items-center gap-1 truncate font-mono text-cyan-400 hover:underline"
                   >
-                    {activeDep.public_url}
+                    {activeDepSafeUrl}
                     <ExternalLink className="h-3 w-3 shrink-0" />
                   </a>
                   <button
-                    onClick={() => navigator.clipboard.writeText(activeDep.public_url)}
+                    onClick={() => navigator.clipboard.writeText(activeDepSafeUrl)}
                     className="text-slate-400 hover:text-slate-200"
                     title="复制 URL"
                   >

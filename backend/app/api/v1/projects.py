@@ -29,6 +29,8 @@ from app.services.deployer import (
     validate_checkpoint_target_uri,
     validate_git_branch,
     validate_git_repo_url,
+    validate_health_path,
+    validate_health_port,
 )
 from app.services.runtime_service import slugify
 
@@ -74,7 +76,7 @@ def project_to_out(session: Session, project: Project) -> ProjectOut:
 
 
 @router.get("/projects", response_model=list[ProjectOut])
-async def list_projects(
+def list_projects(
     _user: User = Depends(require_viewer),
     session: Session = Depends(get_session),
 ) -> list[ProjectOut]:
@@ -83,7 +85,7 @@ async def list_projects(
 
 
 @router.post("/projects", response_model=ProjectOut)
-async def create_project(
+def create_project(
     body: ProjectCreateIn,
     _user: User = Depends(require_operator),
     session: Session = Depends(get_session),
@@ -102,6 +104,8 @@ async def create_project(
         branch = validate_git_branch(branch)
     checkpoint_dir = validate_checkpoint_dir(body.checkpoint_dir)
     checkpoint_target_uri = validate_checkpoint_target_uri(body.checkpoint_target_uri)
+    health_port = validate_health_port(body.health_port)
+    health_path = validate_health_path(body.health_path)
 
     vault = get_vault()
     project = Project(
@@ -120,8 +124,8 @@ async def create_project(
         preferred_shape=body.preferred_shape,
         exclusive_runtime=body.exclusive_runtime,
         min_free_vram_mb=body.min_free_vram_mb,
-        health_port=body.health_port,
-        health_path=body.health_path or "/health",
+        health_port=health_port,
+        health_path=health_path,
         enable_tunnel=body.enable_tunnel,
         checkpoint_dir=checkpoint_dir,
         checkpoint_target_uri=checkpoint_target_uri,
@@ -134,7 +138,7 @@ async def create_project(
 
 
 @router.get("/projects/{project_id}", response_model=ProjectOut)
-async def get_project(
+def get_project(
     project_id: str,
     _user: User = Depends(require_viewer),
     session: Session = Depends(get_session),
@@ -146,7 +150,7 @@ async def get_project(
 
 
 @router.patch("/projects/{project_id}", response_model=ProjectOut)
-async def update_project(
+def update_project(
     project_id: str,
     body: ProjectUpdateIn,
     _user: User = Depends(require_operator),
@@ -165,6 +169,8 @@ async def update_project(
         project.branch = validate_git_branch(project.branch or "main")
     project.checkpoint_dir = validate_checkpoint_dir(project.checkpoint_dir)
     project.checkpoint_target_uri = validate_checkpoint_target_uri(project.checkpoint_target_uri)
+    project.health_port = validate_health_port(project.health_port)
+    project.health_path = validate_health_path(project.health_path)
     if env_vars is not None:
         vault = get_vault()
         existing = vault.decrypt_json(project.enc_env_json) if project.enc_env_json else {}
@@ -219,7 +225,7 @@ async def trigger_deploy(
 
 
 @router.get("/deployments", response_model=list[DeploymentOut])
-async def list_deployments(
+def list_deployments(
     project_id: Optional[str] = Query(default=None),
     runtime_id: Optional[str] = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
@@ -236,7 +242,7 @@ async def list_deployments(
 
 
 @router.get("/deployments/{deployment_id}", response_model=DeploymentOut)
-async def get_deployment(
+def get_deployment(
     deployment_id: str,
     _user: User = Depends(require_viewer),
     session: Session = Depends(get_session),

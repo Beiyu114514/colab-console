@@ -13,9 +13,10 @@ from app.models.entities import AlertRule, Deployment, MetricSample, Project, Ru
 from app.models.schemas import LatestMetricOut, RuntimeCreateIn, RuntimeOut
 from app.providers.base import ColabAPIError
 from app.providers.registry import registry
+from app.services.alert_service import trigger_alert
 from app.services.auth_service import ensure_mock_account, get_valid_access_token
 from app.services.monitor import sample_runtime
-from app.services.token_refresher import compute_ttl_seconds, parse_iso_dt
+from app.services.token_refresher import compute_ttl_seconds, mark_runtime_deployments_lost, parse_iso_dt
 
 
 def slugify(name: str) -> str:
@@ -136,6 +137,7 @@ async def sync_runtimes_from_provider(session: Session) -> list[RuntimeRecord]:
         session.add(rt)
 
     # Mark locally tracked READY runtimes not present remotely as UNREACHABLE (only in live mode)
+    lost_runtimes: list[RuntimeRecord] = []
     if mode == "live":
         local_ready = session.exec(
             select(RuntimeRecord).where(
@@ -149,8 +151,19 @@ async def sync_runtimes_from_provider(session: Session) -> list[RuntimeRecord]:
                 rt.last_error = "No longer returned by Colab list_runtimes"
                 rt.updated_at = utcnow()
                 session.add(rt)
+                lost_runtimes.append(rt)
 
     session.commit()
+    for rt in lost_runtimes:
+        await mark_runtime_deployments_lost(session, rt)
+        await trigger_alert(
+            session,
+            rule_type="RUNTIME_LOST",
+            severity="critical",
+            title=f"运行时失联或已被回收: {rt.display_name or rt.resource_name}",
+            detail=rt.last_error,
+            runtime_id=rt.id,
+        )
     return list(
         session.exec(
             select(RuntimeRecord)
@@ -229,6 +242,18 @@ async def _finalize_runtime_operation(runtime_id: str, op_name: str, mode: str) 
                 await asyncio.sleep(2.0)
                 op = await control.get_operation(access_token, op_name)
 
+            if not op.get("done"):
+                rt.status = "UNREACHABLE"
+                rt.last_error = f"Provisioning operation timed out before completion (operation={op_name})"
+                rt.updated_at = utcnow()
+                session.add(rt)
+                session.commit()
+                await event_bus.publish_global(
+                    "runtime_updated",
+                    {"runtime_id": rt.id, "status": rt.status, "error": rt.last_error},
+                )
+                return rt
+
             if op.get("error"):
                 err = op["error"]
                 rt.status = "UNREACHABLE"
@@ -248,13 +273,27 @@ async def _finalize_runtime_operation(runtime_id: str, op_name: str, mode: str) 
             if resp_rt.get("version"):
                 rt.runtime_version = resp_rt["version"]
             conn = resp_rt.get("connectionInfo") or {}
-            if not conn.get("token"):
+            if (not conn.get("token") or not conn.get("url")) and not rt.resource_name.startswith("runtimes/pending-"):
                 # Fetch explicitly if operation response omits connectionInfo
                 resp_rt = await control.get_runtime(access_token, rt.resource_name)
                 conn = resp_rt.get("connectionInfo") or {}
 
-            rt.enc_proxy_url = vault.encrypt_str(conn.get("url", ""))
-            rt.enc_proxy_token = vault.encrypt_str(conn.get("token", ""))
+            proxy_url = str(conn.get("url") or "").strip()
+            proxy_token = str(conn.get("token") or "").strip()
+            if not proxy_url or not proxy_token:
+                rt.status = "UNREACHABLE"
+                rt.last_error = "Provisioning completed without valid proxy connectionInfo (missing url or token)"
+                rt.updated_at = utcnow()
+                session.add(rt)
+                session.commit()
+                await event_bus.publish_global(
+                    "runtime_updated",
+                    {"runtime_id": rt.id, "status": rt.status, "error": rt.last_error},
+                )
+                return rt
+
+            rt.enc_proxy_url = vault.encrypt_str(proxy_url)
+            rt.enc_proxy_token = vault.encrypt_str(proxy_token)
             rt.token_expire_at = parse_iso_dt(conn.get("expireTime"))
             rt.status = "READY"
             rt.last_error = ""

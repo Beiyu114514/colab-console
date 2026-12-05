@@ -3,6 +3,7 @@ import base64
 from collections.abc import AsyncIterator
 import json
 from typing import Any, Optional
+from urllib.parse import quote
 import uuid
 
 import httpx
@@ -11,8 +12,31 @@ import websockets
 from app.providers.base import ColabAPIError, ExecResult, JupyterProxyProvider, RuntimeConnection
 
 
-def _clean_path(path: str) -> str:
-    return path.strip().lstrip("/")
+def _sanitize_jupyter_path(path: str, *, allow_empty: bool = False) -> str:
+    raw = (path or "").strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw) or "\\" in raw:
+        raise ColabAPIError("Invalid file path.", status_code=400, reason="INVALID_PATH")
+    trimmed = raw.lstrip("/")
+    if not trimmed:
+        if allow_empty:
+            return ""
+        raise ColabAPIError("Path must not be empty.", status_code=400, reason="INVALID_PATH")
+    parts: list[str] = []
+    for seg in trimmed.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            raise ColabAPIError("Path traversal ('..') is forbidden.", status_code=400, reason="INVALID_PATH")
+        parts.append(seg)
+    if not parts and not allow_empty:
+        raise ColabAPIError("Path must not be empty.", status_code=400, reason="INVALID_PATH")
+    return "/".join(parts)
+
+
+def _encode_jupyter_path(clean_path: str) -> str:
+    if not clean_path:
+        return ""
+    return "/".join(quote(seg, safe="") for seg in clean_path.split("/"))
 
 
 def _to_ws_url(http_url: str) -> str:
@@ -81,7 +105,7 @@ class LiveJupyterProxyProvider(JupyterProxyProvider):
         return await self._req(conn, "POST", "/api/kernels", json_body={"name": name})
 
     async def delete_kernel(self, conn: RuntimeConnection, kernel_id: str) -> None:
-        await self._req(conn, "DELETE", f"/api/kernels/{kernel_id}")
+        await self._req(conn, "DELETE", f"/api/kernels/{quote(kernel_id, safe='')}")
 
     async def list_sessions(self, conn: RuntimeConnection) -> list[dict[str, Any]]:
         data = await self._req(conn, "GET", "/api/sessions")
@@ -103,7 +127,7 @@ class LiveJupyterProxyProvider(JupyterProxyProvider):
         return await self._req(conn, "POST", "/api/sessions", json_body=body)
 
     async def delete_session(self, conn: RuntimeConnection, session_id: str) -> None:
-        await self._req(conn, "DELETE", f"/api/sessions/{session_id}")
+        await self._req(conn, "DELETE", f"/api/sessions/{quote(session_id, safe='')}")
 
     async def execute_python(
         self,
@@ -121,7 +145,7 @@ class LiveJupyterProxyProvider(JupyterProxyProvider):
 
         msg_id = uuid.uuid4().hex
         session_id = uuid.uuid4().hex
-        ws_url = f"{_to_ws_url(conn.proxy_url)}/api/kernels/{kid}/channels?session_id={session_id}"
+        ws_url = f"{_to_ws_url(conn.proxy_url)}/api/kernels/{quote(str(kid), safe='')}/channels?session_id={session_id}"
         req_msg = {
             "header": {
                 "msg_id": msg_id,
@@ -203,8 +227,10 @@ class LiveJupyterProxyProvider(JupyterProxyProvider):
         )
 
     async def list_files(self, conn: RuntimeConnection, path: str = "content") -> list[dict[str, Any]]:
-        clean = _clean_path(path)
-        data = await self._req(conn, "GET", f"/api/contents/{clean}", params={"content": "1"})
+        clean = _sanitize_jupyter_path(path, allow_empty=True)
+        encoded = _encode_jupyter_path(clean)
+        endpoint = f"/api/contents/{encoded}" if encoded else "/api/contents"
+        data = await self._req(conn, "GET", endpoint, params={"content": "1"})
         if not isinstance(data, dict):
             return []
         entries = data.get("content") or []
@@ -226,12 +252,13 @@ class LiveJupyterProxyProvider(JupyterProxyProvider):
         return results
 
     async def ensure_directory(self, conn: RuntimeConnection, path: str) -> None:
-        parts = [p for p in _clean_path(path).split("/") if p]
+        parts = [p for p in _sanitize_jupyter_path(path).split("/") if p]
         current = ""
         for part in parts:
             current = f"{current}/{part}" if current else part
+            encoded = _encode_jupyter_path(current)
             try:
-                await self._req(conn, "PUT", f"/api/contents/{current}", json_body={"type": "directory"})
+                await self._req(conn, "PUT", f"/api/contents/{encoded}", json_body={"type": "directory"})
             except ColabAPIError as exc:
                 if exc.status_code not in (400, 409):
                     raise
@@ -243,7 +270,8 @@ class LiveJupyterProxyProvider(JupyterProxyProvider):
         data: bytes,
         chunk_size: int = 32 * 1024 * 1024,
     ) -> None:
-        clean = _clean_path(path)
+        clean = _sanitize_jupyter_path(path)
+        encoded = _encode_jupyter_path(clean)
         parent = "/".join(clean.split("/")[:-1])
         if parent:
             await self.ensure_directory(conn, parent)
@@ -254,7 +282,7 @@ class LiveJupyterProxyProvider(JupyterProxyProvider):
                 "format": "base64",
                 "content": base64.b64encode(data).decode("ascii"),
             }
-            await self._req(conn, "PUT", f"/api/contents/{clean}", json_body=payload, timeout=120.0)
+            await self._req(conn, "PUT", f"/api/contents/{encoded}", json_body=payload, timeout=120.0)
             return
 
         # Colab docs: send pieces with chunk=1, 2, ... and chunk=-1 on the final piece (<50MB each)
@@ -269,11 +297,14 @@ class LiveJupyterProxyProvider(JupyterProxyProvider):
                 "content": base64.b64encode(piece).decode("ascii"),
                 "chunk": chunk_num,
             }
-            await self._req(conn, "PUT", f"/api/contents/{clean}", json_body=payload, timeout=120.0)
+            await self._req(conn, "PUT", f"/api/contents/{encoded}", json_body=payload, timeout=120.0)
 
     async def delete_file(self, conn: RuntimeConnection, path: str) -> None:
-        clean = _clean_path(path)
-        await self._req(conn, "DELETE", f"/api/contents/{clean}")
+        clean = _sanitize_jupyter_path(path)
+        if clean in ("content", "tmp"):
+            raise ColabAPIError("Deleting runtime system directory is forbidden", status_code=400)
+        encoded = _encode_jupyter_path(clean)
+        await self._req(conn, "DELETE", f"/api/contents/{encoded}")
 
     async def download_file_stream(
         self,
@@ -281,15 +312,20 @@ class LiveJupyterProxyProvider(JupyterProxyProvider):
         path: str,
         range_header: Optional[str] = None,
     ) -> tuple[int, dict[str, str], AsyncIterator[bytes]]:
-        clean = _clean_path(path)
-        url = f"{conn.proxy_url.rstrip('/')}/files/{clean}"
+        clean = _sanitize_jupyter_path(path)
+        encoded = _encode_jupyter_path(clean)
+        url = f"{conn.proxy_url.rstrip('/')}/files/{encoded}"
         headers = {"X-Colab-Runtime-Proxy-Token": conn.proxy_token}
         if range_header:
             headers["Range"] = range_header
 
         client = httpx.AsyncClient(timeout=None)
-        req = client.build_request("GET", url, headers=headers)
-        resp = await client.send(req, stream=True)
+        try:
+            req = client.build_request("GET", url, headers=headers)
+            resp = await client.send(req, stream=True)
+        except Exception:
+            await client.aclose()
+            raise
         if resp.status_code >= 400:
             body = await resp.aread()
             await resp.aclose()

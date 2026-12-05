@@ -133,12 +133,17 @@ def test_mock_exec_and_pty_do_not_leak_host_secrets(tmp_path: Path, monkeypatch:
         "ALLOW_MOCK_LOCAL_EXEC": "true",
         "MASTER_KEY": "super-secret-master-key-value",
         "GOOGLE_CLIENT_SECRET": "super-secret-google-oauth-secret",
+        "INITIAL_ADMIN_USERNAME": "secadmin",
         "INITIAL_ADMIN_PASSWORD": "SuperSecretInitPassword!",
         "CUSTOM_HOST_SECRET": "host-only-credential-999",
     }
     app = _make_app(tmp_path, monkeypatch, extra_env=secret_env)
     with TestClient(app) as tc:
-        _bootstrap_admin(tc)
+        login = tc.post(
+            "/api/v1/users/auth/login",
+            json={"username": "secadmin", "password": "SuperSecretInitPassword!"},
+        )
+        assert login.status_code == 200
         rt_id = tc.get("/api/v1/runtimes").json()[0]["id"]
 
         # 1) Quick Python execution must not inherit host secrets

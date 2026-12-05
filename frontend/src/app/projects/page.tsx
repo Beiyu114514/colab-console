@@ -12,7 +12,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { api } from "@/lib/api";
+import { api, safeExternalHttpUrl } from "@/lib/api";
 import type { ProjectItem, RuntimeItem } from "@/lib/types";
 import { useAuth } from "@/components/AuthProvider";
 import { StatusBadge } from "@/components/StatusBadge";
@@ -158,6 +158,7 @@ export default function ProjectsPage() {
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         {projects.map((p) => {
           const latest = p.latest_deployment;
+          const safePublicUrl = safeExternalHttpUrl(latest?.public_url);
           return (
             <div
               key={p.id}
@@ -222,16 +223,16 @@ export default function ProjectsPage() {
                   )}
                 </div>
 
-                {latest?.public_url && (
+                {safePublicUrl && (
                   <div className="mt-3 flex items-center justify-between rounded-lg border border-cyan-500/20 bg-cyan-500/10 px-3 py-2 text-xs">
                     <span className="text-cyan-200">服务访问地址</span>
                     <a
-                      href={latest.public_url}
+                      href={safePublicUrl}
                       target="_blank"
-                      rel="noreferrer"
+                      rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 font-mono text-cyan-300 hover:underline"
                     >
-                      {latest.public_url}
+                      {safePublicUrl}
                       <ExternalLink className="h-3 w-3" />
                     </a>
                   </div>

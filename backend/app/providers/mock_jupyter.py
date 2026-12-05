@@ -63,7 +63,12 @@ class MockJupyterProxyProvider(JupyterProxyProvider):
 
     def _resolve_safe_path(self, conn: RuntimeConnection, rel_path: str) -> Path:
         root = self._fs_root(conn).resolve()
-        clean = rel_path.strip().lstrip("/")
+        raw = (rel_path or "").strip()
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw) or "\\" in raw:
+            raise ColabAPIError("Invalid file path", status_code=400, reason="INVALID_PATH")
+        clean = raw.lstrip("/")
+        if any(seg == ".." for seg in clean.split("/")):
+            raise ColabAPIError("Path traversal outside runtime root is forbidden", status_code=400)
         target = (root / clean).resolve() if clean else root
         if target != root and root not in target.parents:
             raise ColabAPIError("Path traversal outside runtime root is forbidden", status_code=400)
@@ -237,7 +242,15 @@ class MockJupyterProxyProvider(JupyterProxyProvider):
                 fp.write(data[i : i + chunk_size])
 
     async def delete_file(self, conn: RuntimeConnection, path: str) -> None:
+        root = self._fs_root(conn).resolve()
         target = self._resolve_safe_path(conn, path)
+        protected = {root, (root / "content").resolve(), (root / "tmp").resolve()}
+        if target in protected:
+            raise ColabAPIError(
+                "Deleting runtime root or protected system directory is forbidden",
+                status_code=400,
+                reason="FORBIDDEN_DELETE_ROOT",
+            )
         if not target.exists():
             raise ColabAPIError(f"File not found: {path}", status_code=404)
         if target.is_dir():

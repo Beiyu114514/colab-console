@@ -35,6 +35,9 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./data/colab_console.db"
     mock_root_dir: str = "/tmp/colab-console-mock"
     allow_mock_local_exec: bool = False
+    max_upload_size_mb: int = 100
+    allow_private_webhooks: bool = False
+    allowed_public_url_hosts: str = ""
 
     # Web & CORS
     frontend_url: str = "http://localhost:3000"
@@ -99,6 +102,14 @@ class Settings(BaseSettings):
     @property
     def has_google_oauth_config(self) -> bool:
         return bool(self.google_client_id.strip() and self.google_client_secret.strip())
+
+    @property
+    def allowed_public_url_host_list(self) -> list[str]:
+        return [
+            item.strip().lower()
+            for item in self.allowed_public_url_hosts.split(",")
+            if item.strip()
+        ]
 
 
 @lru_cache

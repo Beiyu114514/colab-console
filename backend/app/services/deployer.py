@@ -16,7 +16,7 @@ from app.models.schemas import DeploymentOut, DeployRequestIn
 from app.providers.base import ColabAPIError
 from app.providers.registry import registry
 from app.services.alert_service import trigger_alert
-from app.services.monitor import build_runtime_connection, sample_runtime
+from app.services.monitor import build_runtime_connection, sample_runtime, sanitize_public_url
 from app.services.scheduler import select_or_provision_runtime
 
 _SCP_GIT_URL_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[A-Za-z0-9._/@~+-]+$")
@@ -63,6 +63,39 @@ def validate_git_branch(branch: str) -> str:
             "Invalid Git branch name.",
             status_code=400,
             reason="INVALID_GIT_BRANCH",
+        )
+    return clean
+
+
+def validate_health_port(health_port: Optional[int]) -> Optional[int]:
+    if health_port is None:
+        return None
+    try:
+        port = int(health_port)
+    except (TypeError, ValueError) as exc:
+        raise ColabAPIError("Invalid health_port.", status_code=400, reason="INVALID_HEALTH_PORT") from exc
+    if not (1 <= port <= 65535):
+        raise ColabAPIError(
+            "health_port must be between 1 and 65535.",
+            status_code=400,
+            reason="INVALID_HEALTH_PORT",
+        )
+    return port
+
+
+def validate_health_path(health_path: Optional[str]) -> str:
+    clean = (health_path or "/health").strip() or "/health"
+    if (
+        not clean.startswith("/")
+        or clean.startswith("//")
+        or "\\" in clean
+        or _has_control_chars(clean)
+        or any(ch.isspace() for ch in clean)
+    ):
+        raise ColabAPIError(
+            "health_path must start with '/' (not '//') and contain no whitespace or control characters.",
+            status_code=400,
+            reason="INVALID_HEALTH_PATH",
         )
     return clean
 
@@ -406,7 +439,7 @@ def deployment_to_out(session: Session, dep: Deployment) -> DeploymentOut:
         pid=dep.pid,
         workdir=dep.workdir,
         log_path=dep.log_path,
-        public_url=dep.public_url,
+        public_url=sanitize_public_url(dep.public_url, rt.provider_mode if rt else "live"),
         health_status=dep.health_status,
         exit_code=dep.exit_code,
         error_message=dep.error_message,
@@ -467,6 +500,8 @@ async def deploy_project(
         validate_checkpoint_dir(project.checkpoint_dir)
     if project.checkpoint_target_uri:
         validate_checkpoint_target_uri(project.checkpoint_target_uri)
+    validate_health_port(project.health_port)
+    validate_health_path(project.health_path)
 
     rt, reason = await select_or_provision_runtime(
         session=session,

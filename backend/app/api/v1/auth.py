@@ -21,7 +21,7 @@ router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
 
 @router.get("/status", response_model=SystemStatusOut)
-async def get_auth_status(
+def get_auth_status(
     _user: User = Depends(require_viewer),
     session: Session = Depends(get_session),
 ) -> SystemStatusOut:
@@ -49,11 +49,11 @@ async def switch_mode(
     registry.set_mode(body.mode)
     if body.mode == "mock":
         await seed_demo_data_if_empty()
-    return await get_auth_status(_admin, session)
+    return get_auth_status(_admin, session)
 
 
 @router.get("/google/login")
-async def google_login(_admin: User = Depends(require_admin)) -> dict[str, str]:
+def google_login(_admin: User = Depends(require_admin)) -> dict[str, str]:
     url, _state = create_oauth_login_url()
     return {"authorize_url": url}
 
@@ -77,7 +77,7 @@ async def google_callback(
 
 
 @router.post("/logout")
-async def logout(
+def logout(
     _admin: User = Depends(require_admin),
     session: Session = Depends(get_session),
 ) -> dict[str, str]:

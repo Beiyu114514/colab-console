@@ -1,7 +1,24 @@
-from datetime import datetime
-from typing import Literal, Optional
+from datetime import datetime, timezone
+from typing import Annotated, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field, PlainSerializer
+
+
+def _ensure_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _serialize_utc(value: datetime) -> str:
+    return _ensure_utc(value).isoformat().replace("+00:00", "Z")
+
+
+UTCDatetime = Annotated[
+    datetime,
+    AfterValidator(_ensure_utc),
+    PlainSerializer(_serialize_utc, return_type=str, when_used="json"),
+]
 
 
 class SystemStatusOut(BaseModel):
@@ -34,7 +51,7 @@ class RuntimeCreateIn(BaseModel):
 
 
 class LatestMetricOut(BaseModel):
-    ts: datetime
+    ts: UTCDatetime
     gpu_name: str
     gpu_util_pct: float
     gpu_mem_used_mb: float
@@ -58,11 +75,11 @@ class RuntimeOut(BaseModel):
     shape: str
     runtime_version: str
     status: str
-    token_expire_at: Optional[datetime] = None
+    token_expire_at: Optional[UTCDatetime] = None
     token_ttl_seconds: Optional[int] = None
     last_error: str
-    last_seen_at: Optional[datetime] = None
-    created_at: datetime
+    last_seen_at: Optional[UTCDatetime] = None
+    created_at: UTCDatetime
     latest_metric: Optional[LatestMetricOut] = None
     active_deployments: int = 0
 
@@ -83,7 +100,7 @@ class ProjectCreateIn(BaseModel):
     preferred_shape: str = "SHAPE_STANDARD"
     exclusive_runtime: bool = False
     min_free_vram_mb: int = 2048
-    health_port: Optional[int] = None
+    health_port: Optional[int] = Field(default=None, ge=1, le=65535)
     health_path: str = "/health"
     enable_tunnel: bool = False
     checkpoint_dir: str = ""
@@ -106,7 +123,7 @@ class ProjectUpdateIn(BaseModel):
     preferred_shape: Optional[str] = None
     exclusive_runtime: Optional[bool] = None
     min_free_vram_mb: Optional[int] = None
-    health_port: Optional[int] = None
+    health_port: Optional[int] = Field(default=None, ge=1, le=65535)
     health_path: Optional[str] = None
     enable_tunnel: Optional[bool] = None
     checkpoint_dir: Optional[str] = None
@@ -138,8 +155,8 @@ class ProjectOut(BaseModel):
     checkpoint_target_uri: str
     env_keys: list[str]
     env_masked: dict[str, str]
-    created_at: datetime
-    updated_at: datetime
+    created_at: UTCDatetime
+    updated_at: UTCDatetime
     latest_deployment: Optional["DeploymentOut"] = None
 
 
@@ -166,10 +183,10 @@ class DeploymentOut(BaseModel):
     health_status: str
     exit_code: Optional[int]
     error_message: str
-    checkpoint_synced_at: Optional[datetime]
-    started_at: datetime
-    finished_at: Optional[datetime]
-    updated_at: datetime
+    checkpoint_synced_at: Optional[UTCDatetime]
+    started_at: UTCDatetime
+    finished_at: Optional[UTCDatetime]
+    updated_at: UTCDatetime
 
 
 class KernelOut(BaseModel):
@@ -204,8 +221,8 @@ class AlertRuleOut(BaseModel):
     threshold: float
     webhook_url: str
     enabled: bool
-    last_triggered_at: Optional[datetime]
-    created_at: datetime
+    last_triggered_at: Optional[UTCDatetime]
+    created_at: UTCDatetime
 
 
 class AlertEventOut(BaseModel):
@@ -218,7 +235,7 @@ class AlertEventOut(BaseModel):
     runtime_id: Optional[str]
     deployment_id: Optional[str]
     delivered: bool
-    created_at: datetime
+    created_at: UTCDatetime
 
 
 class DashboardSummaryOut(BaseModel):
@@ -246,8 +263,8 @@ class UserOut(BaseModel):
     role: UserRole
     is_active: bool
     created_by: str
-    last_login_at: Optional[datetime] = None
-    created_at: datetime
+    last_login_at: Optional[UTCDatetime] = None
+    created_at: UTCDatetime
 
 
 class ConsoleAuthStatusOut(BaseModel):
@@ -270,7 +287,7 @@ class LoginIn(BaseModel):
 class LoginOut(BaseModel):
     access_token: str
     token_type: str = "bearer"
-    expires_at: datetime
+    expires_at: UTCDatetime
     user: UserOut
 
 

@@ -19,44 +19,26 @@ import type {
 export const API_BASE =
   process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") || "http://localhost:8000";
 
-const TOKEN_STORAGE_KEY = "colab_console_session_token";
+const LEGACY_TOKEN_STORAGE_KEY = "colab_console_session_token";
 let onUnauthorizedHandler: (() => void) | null = null;
 
-export function setUnauthorizedHandler(fn: (() => void) | null): void {
-  onUnauthorizedHandler = fn;
-}
-
-export function getStoredToken(): string {
-  if (typeof window === "undefined") return "";
-  try {
-    return window.sessionStorage.getItem(TOKEN_STORAGE_KEY) || "";
-  } catch {
-    return "";
-  }
-}
-
-export function setStoredToken(token: string | null): void {
+function clearLegacyStoredToken(): void {
   if (typeof window === "undefined") return;
   try {
-    if (token) {
-      window.sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
-    } else {
-      window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-    }
+    window.sessionStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY);
   } catch {
     // ignore storage errors
   }
 }
 
-export function appendAuthToken(url: string): string {
-  const tok = getStoredToken();
-  if (!tok) return url;
-  const sep = url.includes("?") ? "&" : "?";
-  return `${url}${sep}token=${encodeURIComponent(tok)}`;
+clearLegacyStoredToken();
+
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+  onUnauthorizedHandler = fn;
 }
 
 export function sseUrl(path: string): string {
-  return appendAuthToken(`${API_BASE}${path}`);
+  return `${API_BASE}${path}`;
 }
 
 export function wsBaseUrl(): string {
@@ -70,75 +52,133 @@ export function wsBaseUrl(): string {
 }
 
 export function wsAuthUrl(path: string): string {
-  return appendAuthToken(`${wsBaseUrl()}${path}`);
+  return `${wsBaseUrl()}${path}`;
+}
+
+export function safeExternalHttpUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function formatValidationDetail(detail: unknown): string {
+  if (typeof detail === "string") {
+    return detail;
+  }
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object") {
+          const rec = item as { loc?: unknown; msg?: unknown };
+          const msg = typeof rec.msg === "string" ? rec.msg : JSON.stringify(item);
+          if (Array.isArray(rec.loc) && rec.loc.length > 0) {
+            const locParts =
+              rec.loc.length > 1 && ["body", "query", "path"].includes(String(rec.loc[0]))
+                ? rec.loc.slice(1)
+                : rec.loc;
+            return `${locParts.map(String).join(".")}: ${msg}`;
+          }
+          return msg;
+        }
+        return String(item);
+      })
+      .filter(Boolean);
+    return parts.join("; ");
+  }
+  if (detail && typeof detail === "object") {
+    return JSON.stringify(detail);
+  }
+  return "";
+}
+
+function extractErrorMessage(rawText: string, fallback: string): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) return fallback;
+  try {
+    const parsed = JSON.parse(trimmed) as { error?: unknown; detail?: unknown };
+    if (parsed && typeof parsed === "object") {
+      if (typeof parsed.error === "string" && parsed.error.trim()) {
+        return parsed.error;
+      }
+      if (parsed.detail !== undefined && parsed.detail !== null) {
+        const formatted = formatValidationDetail(parsed.detail);
+        if (formatted) return formatted;
+      }
+    }
+  } catch {
+    // Non-JSON response body (e.g. reverse proxy 502/504 HTML or plain text)
+  }
+  return trimmed.slice(0, 300) || fallback;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const token = getStoredToken();
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
     credentials: "include",
     headers: {
       ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(init?.headers || {}),
     },
     cache: "no-store",
   });
+  const rawText = await res.text();
   if (!res.ok) {
     if (res.status === 401 && !path.startsWith("/api/v1/users/auth/")) {
-      setStoredToken(null);
+      clearLegacyStoredToken();
       onUnauthorizedHandler?.();
     }
-    let msg = `HTTP ${res.status}`;
-    try {
-      const data = await res.json();
-      msg = data.error || data.detail || msg;
-    } catch {
-      msg = (await res.text()) || msg;
-    }
-    throw new Error(msg);
+    throw new Error(extractErrorMessage(rawText, `HTTP ${res.status}`));
   }
-  return (await res.json()) as T;
+  if (!rawText) {
+    return undefined as T;
+  }
+  return JSON.parse(rawText) as T;
 }
 
 export const api = {
-  // Console multi-user authentication & RBAC
+  // Console multi-user authentication & RBAC (HttpOnly cookie sessions)
   getConsoleAuthStatus: () => request<ConsoleAuthStatus>("/api/v1/users/auth/status"),
   setupInitialAdmin: async (body: {
     username: string;
     display_name: string;
     password: string;
   }) => {
-    const res = await request<LoginResponse>("/api/v1/users/auth/setup", {
+    clearLegacyStoredToken();
+    return request<LoginResponse>("/api/v1/users/auth/setup", {
       method: "POST",
       body: JSON.stringify(body),
     });
-    setStoredToken(res.access_token);
-    return res;
   },
   loginConsole: async (body: { username: string; password: string }) => {
-    const res = await request<LoginResponse>("/api/v1/users/auth/login", {
+    clearLegacyStoredToken();
+    return request<LoginResponse>("/api/v1/users/auth/login", {
       method: "POST",
       body: JSON.stringify(body),
     });
-    setStoredToken(res.access_token);
-    return res;
   },
   logoutConsole: async () => {
     try {
       await request<{ status: string }>("/api/v1/users/auth/logout", { method: "POST" });
     } finally {
-      setStoredToken(null);
+      clearLegacyStoredToken();
     }
   },
   changePassword: async (body: { current_password: string; new_password: string }) => {
-    const res = await request<LoginResponse>("/api/v1/users/auth/change-password", {
+    clearLegacyStoredToken();
+    return request<LoginResponse>("/api/v1/users/auth/change-password", {
       method: "POST",
       body: JSON.stringify(body),
     });
-    setStoredToken(res.access_token);
-    return res;
   },
   listUsers: () => request<ConsoleUser[]>("/api/v1/users"),
   createUser: (body: {
@@ -323,9 +363,7 @@ export const api = {
       { method: "DELETE" }
     ),
   downloadUrl: (runtimeId: string, path: string) =>
-    appendAuthToken(
-      `${API_BASE}/api/v1/runtimes/${runtimeId}/files/download?path=${encodeURIComponent(path)}`
-    ),
+    `${API_BASE}/api/v1/runtimes/${runtimeId}/files/download?path=${encodeURIComponent(path)}`,
 };
 
 export function formatBytes(bytes: number | null | undefined): string {

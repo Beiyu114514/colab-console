@@ -3,6 +3,7 @@ import json
 import math
 import time
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from sqlmodel import Session, delete, select
 
@@ -15,11 +16,11 @@ from app.providers.base import ColabAPIError, RuntimeConnection
 from app.providers.mock_colab import lookup_spec_meta
 from app.providers.registry import registry
 from app.services.alert_service import trigger_alert
-from app.services.token_refresher import refresh_single_runtime_token
+from app.services.token_refresher import mark_runtime_deployments_lost, refresh_single_runtime_token
 
 # Pure-stdlib probe script executed inside a Colab runtime to fetch GPU/CPU/RAM/Disk & deployed process states
 RUNTIME_PROBE_SCRIPT = r"""
-import glob, json, os, shutil, subprocess, urllib.request
+import glob, http.client, json, os, shutil, subprocess
 
 root = os.environ.get("COLAB_MOCK_ROOT", "")
 status_dir = os.path.join(root, "tmp", "colab_console") if root else "/tmp/colab_console"
@@ -76,6 +77,16 @@ disk_total_gb = round(du.total / (1024**3), 2)
 disk_used_gb = round(du.used / (1024**3), 2)
 
 # 4. Inspect deployed runner_daemon status files
+def _safe_health_path(raw_path):
+    if not isinstance(raw_path, str):
+        return None
+    p = raw_path.strip() or "/health"
+    if not p.startswith("/") or p.startswith("//"):
+        return None
+    if any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in p) or "\\" in p:
+        return None
+    return p
+
 deployments = {}
 if os.path.isdir(status_dir):
     for sf in glob.glob(os.path.join(status_dir, "*.status.json")):
@@ -91,23 +102,40 @@ if os.path.isdir(status_dir):
                 try:
                     os.kill(int(pid), 0)
                     # Check if zombie
-                    stat_path = f"/proc/{pid}/stat"
+                    stat_path = f"/proc/{int(pid)}/stat"
                     if os.path.exists(stat_path):
                         with open(stat_path) as pf:
                             if " Z " not in pf.read():
                                 alive = True
                     else:
                         alive = True
-                except OSError:
+                except (OSError, ValueError, TypeError):
                     alive = False
-            st["alive"] = alive
-            # Optional HTTP health probe for SERVICE workloads
-            port = st.get("health_port")
-            hpath = st.get("health_path") or "/health"
-            if alive and port:
+            # Avoid race when runner exits cleanly between reading status.json and os.kill
+            if not alive and st.get("status") not in ("SUCCEEDED", "FAILED", "STOPPED"):
                 try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}{hpath}", timeout=2) as resp:
-                        st["health_status"] = "healthy" if resp.status < 400 else "unhealthy"
+                    with open(sf) as f2:
+                        st = json.load(f2)
+                except Exception:
+                    pass
+            st["alive"] = alive
+            # Optional HTTP health probe strictly pinned to 127.0.0.1 (no redirects / no userinfo SSRF)
+            port = st.get("health_port")
+            hpath = _safe_health_path(st.get("health_path") or "/health")
+            if alive and port is not None:
+                try:
+                    port_int = int(port)
+                    if not (1 <= port_int <= 65535) or hpath is None:
+                        st["health_status"] = "unhealthy"
+                    else:
+                        conn = http.client.HTTPConnection("127.0.0.1", port_int, timeout=2)
+                        try:
+                            conn.request("GET", hpath)
+                            resp = conn.getresponse()
+                            resp.read(1024)
+                            st["health_status"] = "healthy" if 200 <= resp.status < 400 else "unhealthy"
+                        finally:
+                            conn.close()
                 except Exception:
                     st["health_status"] = "unhealthy"
             elif alive:
@@ -128,6 +156,48 @@ print(json.dumps({
     "deployments": deployments,
 }))
 """
+
+
+def sanitize_public_url(raw_url: Any, provider_mode: str = "live") -> str:
+    """Validates deployment public_url from untrusted runtime status.json before storing/rendering."""
+    if not isinstance(raw_url, str):
+        return ""
+    clean = raw_url.strip()
+    if not clean or len(clean) > 2048:
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in clean):
+        return ""
+    parsed = urlsplit(clean)
+    scheme = parsed.scheme.lower()
+    if parsed.username is not None or parsed.password is not None:
+        return ""
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        return ""
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    if port is not None and not (1 <= port <= 65535):
+        return ""
+
+    extra_hosts = get_settings().allowed_public_url_host_list
+
+    def _host_allowed(host: str) -> bool:
+        if host.endswith(".trycloudflare.com") and len(host) > len(".trycloudflare.com"):
+            return True
+        for rule in extra_hosts:
+            if rule.startswith(".") and host.endswith(rule) and len(host) > len(rule):
+                return True
+            if host == rule:
+                return True
+        return False
+
+    if scheme == "https" and _host_allowed(hostname):
+        return clean
+    if provider_mode == "mock" and scheme == "http" and hostname in ("127.0.0.1", "localhost"):
+        return clean
+    return ""
 
 
 def build_runtime_connection(runtime: RuntimeRecord) -> RuntimeConnection:
@@ -244,14 +314,15 @@ async def sample_runtime(session: Session, runtime: RuntimeRecord) -> Optional[M
     session.commit()
     session.refresh(sample)
 
-    # Evaluate GPU VRAM threshold alerts
+    # Evaluate GPU VRAM threshold alerts strictly against enabled rules
     if sample.gpu_mem_total_mb > 0:
         vram_pct = (sample.gpu_mem_used_mb / sample.gpu_mem_total_mb) * 100.0
-        vram_rule = session.exec(
+        vram_rules = session.exec(
             select(AlertRule).where(AlertRule.rule_type == "GPU_MEM_HIGH", AlertRule.enabled == True)  # noqa: E712
-        ).first()
-        threshold = vram_rule.threshold if vram_rule else 92.0
-        if vram_pct >= threshold:
+        ).all()
+        breached_rules = [r for r in vram_rules if vram_pct >= r.threshold]
+        if breached_rules:
+            threshold = min(r.threshold for r in breached_rules)
             await trigger_alert(
                 session,
                 rule_type="GPU_MEM_HIGH",
@@ -259,6 +330,7 @@ async def sample_runtime(session: Session, runtime: RuntimeRecord) -> Optional[M
                 title=f"GPU 显存使用率超过 {threshold:.0f}%: {runtime.display_name or runtime.resource_name}",
                 detail=f"当前显存 {sample.gpu_mem_used_mb:.0f} / {sample.gpu_mem_total_mb:.0f} MB ({vram_pct:.1f}%)",
                 runtime_id=runtime.id,
+                matched_rules=breached_rules,
             )
 
     await event_bus.publish_global(
@@ -299,8 +371,9 @@ async def _reconcile_deployments(
         if st.get("pid") and dep.pid != int(st["pid"]):
             dep.pid = int(st["pid"])
             changed = True
-        if st.get("public_url") and dep.public_url != st["public_url"]:
-            dep.public_url = str(st["public_url"])
+        safe_pub_url = sanitize_public_url(st.get("public_url"), runtime.provider_mode)
+        if safe_pub_url and dep.public_url != safe_pub_url:
+            dep.public_url = safe_pub_url
             changed = True
 
         new_health = str(st.get("health_status") or dep.health_status)
@@ -343,6 +416,28 @@ async def _reconcile_deployments(
                     runtime_id=runtime.id,
                     deployment_id=dep.id,
                 )
+        else:
+            # Runner process died unexpectedly (e.g. OOM killer / SIGKILL) before recording a terminal state
+            dep.status = "FAILED"
+            dep.health_status = "unknown"
+            dep.exit_code = st.get("exit_code") if st.get("exit_code") is not None else -9
+            if not dep.error_message:
+                dep.error_message = (
+                    f"Workload process (PID {dep.pid or st.get('pid') or '?'}) exited unexpectedly "
+                    f"(last state: {remote_status or 'UNKNOWN'}, possibly OOM/SIGKILL)."
+                )
+            dep.finished_at = dep.finished_at or utcnow()
+            changed = True
+            proj = session.get(Project, dep.project_id)
+            await trigger_alert(
+                session,
+                rule_type="JOB_FAILED",
+                severity="critical",
+                title=f"部署进程异常终止 (OOM/SIGKILL): {proj.name if proj else dep.project_id}",
+                detail=dep.error_message,
+                runtime_id=runtime.id,
+                deployment_id=dep.id,
+            )
 
         if changed:
             dep.updated_at = utcnow()
@@ -363,19 +458,7 @@ async def _reconcile_deployments(
 
 
 async def _mark_deployments_lost(session: Session, runtime: RuntimeRecord) -> None:
-    deps = session.exec(
-        select(Deployment).where(
-            Deployment.runtime_id == runtime.id,
-            Deployment.status.in_(["PENDING", "SYNCING", "BUILDING", "RUNNING"]),  # type: ignore[attr-defined]
-        )
-    ).all()
-    for dep in deps:
-        dep.status = "LOST"
-        dep.error_message = "Associated Colab runtime became unreachable or was reclaimed."
-        dep.finished_at = utcnow()
-        dep.updated_at = utcnow()
-        session.add(dep)
-    session.commit()
+    await mark_runtime_deployments_lost(session, runtime)
 
 
 async def run_monitor_pass() -> int:

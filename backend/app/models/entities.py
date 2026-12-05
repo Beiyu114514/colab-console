@@ -2,7 +2,29 @@ from datetime import datetime, timezone
 from typing import Optional
 import uuid
 
+from sqlalchemy import Column, DateTime, ForeignKey, String, TypeDecorator
 from sqlmodel import Field, SQLModel
+
+
+class UTCDateTime(TypeDecorator):
+    """Normalizes datetimes to UTC in SQLite/SQL and always restores UTC-aware datetimes on read."""
+
+    impl = DateTime
+    cache_ok = True
+
+    def process_bind_param(self, value: Optional[datetime], _dialect):
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            return value
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+    def process_result_value(self, value: Optional[datetime], _dialect):
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
 
 
 def utcnow() -> datetime:
@@ -24,9 +46,9 @@ class OAuthAccount(SQLModel, table=True):
     enc_access_token: str = ""
     enc_refresh_token: str = ""
     scopes: str = ""
-    expires_at: Optional[datetime] = None
-    created_at: datetime = Field(default_factory=utcnow)
-    updated_at: datetime = Field(default_factory=utcnow)
+    expires_at: Optional[datetime] = Field(default=None, sa_type=UTCDateTime)
+    created_at: datetime = Field(default_factory=utcnow, sa_type=UTCDateTime)
+    updated_at: datetime = Field(default_factory=utcnow, sa_type=UTCDateTime)
 
 
 class RuntimeRecord(SQLModel, table=True):
@@ -42,14 +64,14 @@ class RuntimeRecord(SQLModel, table=True):
     runtime_version: str = ""
     enc_proxy_url: str = ""
     enc_proxy_token: str = ""
-    token_expire_at: Optional[datetime] = None
+    token_expire_at: Optional[datetime] = Field(default=None, sa_type=UTCDateTime)
     status: str = Field(default="PROVISIONING")  # PROVISIONING | READY | UNREACHABLE | DELETED
     operation_name: str = ""
     monitor_session_id: str = ""
     last_error: str = ""
-    last_seen_at: Optional[datetime] = None
-    created_at: datetime = Field(default_factory=utcnow)
-    updated_at: datetime = Field(default_factory=utcnow)
+    last_seen_at: Optional[datetime] = Field(default=None, sa_type=UTCDateTime)
+    created_at: datetime = Field(default_factory=utcnow, sa_type=UTCDateTime)
+    updated_at: datetime = Field(default_factory=utcnow, sa_type=UTCDateTime)
 
 
 class Project(SQLModel, table=True):
@@ -77,8 +99,8 @@ class Project(SQLModel, table=True):
     checkpoint_dir: str = ""
     checkpoint_target_uri: str = ""
     enc_env_json: str = ""
-    created_at: datetime = Field(default_factory=utcnow)
-    updated_at: datetime = Field(default_factory=utcnow)
+    created_at: datetime = Field(default_factory=utcnow, sa_type=UTCDateTime)
+    updated_at: datetime = Field(default_factory=utcnow, sa_type=UTCDateTime)
 
 
 class Deployment(SQLModel, table=True):
@@ -98,10 +120,10 @@ class Deployment(SQLModel, table=True):
     health_status: str = Field(default="unknown")  # unknown | healthy | unhealthy
     exit_code: Optional[int] = None
     error_message: str = ""
-    checkpoint_synced_at: Optional[datetime] = None
-    started_at: datetime = Field(default_factory=utcnow)
-    finished_at: Optional[datetime] = None
-    updated_at: datetime = Field(default_factory=utcnow)
+    checkpoint_synced_at: Optional[datetime] = Field(default=None, sa_type=UTCDateTime)
+    started_at: datetime = Field(default_factory=utcnow, sa_type=UTCDateTime)
+    finished_at: Optional[datetime] = Field(default=None, sa_type=UTCDateTime)
+    updated_at: datetime = Field(default_factory=utcnow, sa_type=UTCDateTime)
 
 
 class MetricSample(SQLModel, table=True):
@@ -109,7 +131,7 @@ class MetricSample(SQLModel, table=True):
 
     id: Optional[int] = Field(default=None, primary_key=True)
     runtime_id: str = Field(foreign_key="runtimes.id", index=True)
-    ts: datetime = Field(default_factory=utcnow, index=True)
+    ts: datetime = Field(default_factory=utcnow, index=True, sa_type=UTCDateTime)
     gpu_name: str = ""
     gpu_util_pct: float = 0.0
     gpu_mem_used_mb: float = 0.0
@@ -132,15 +154,18 @@ class AlertRule(SQLModel, table=True):
     threshold: float = 90.0
     webhook_url: str = ""
     enabled: bool = Field(default=True)
-    last_triggered_at: Optional[datetime] = None
-    created_at: datetime = Field(default_factory=utcnow)
+    last_triggered_at: Optional[datetime] = Field(default=None, sa_type=UTCDateTime)
+    created_at: datetime = Field(default_factory=utcnow, sa_type=UTCDateTime)
 
 
 class AlertEvent(SQLModel, table=True):
     __tablename__ = "alert_events"
 
     id: str = Field(default_factory=lambda: new_id("evt"), primary_key=True)
-    rule_id: Optional[str] = Field(default=None, foreign_key="alert_rules.id")
+    rule_id: Optional[str] = Field(
+        default=None,
+        sa_column=Column(String, ForeignKey("alert_rules.id", ondelete="SET NULL"), nullable=True),
+    )
     severity: str = Field(default="warn")  # info | warn | critical
     rule_type: str
     title: str
@@ -148,7 +173,7 @@ class AlertEvent(SQLModel, table=True):
     runtime_id: Optional[str] = None
     deployment_id: Optional[str] = None
     delivered: bool = Field(default=False)
-    created_at: datetime = Field(default_factory=utcnow, index=True)
+    created_at: datetime = Field(default_factory=utcnow, index=True, sa_type=UTCDateTime)
 
 
 class User(SQLModel, table=True):
@@ -161,9 +186,9 @@ class User(SQLModel, table=True):
     role: str = Field(default="viewer")  # admin | operator | viewer
     is_active: bool = Field(default=True)
     created_by: str = ""
-    last_login_at: Optional[datetime] = None
-    created_at: datetime = Field(default_factory=utcnow)
-    updated_at: datetime = Field(default_factory=utcnow)
+    last_login_at: Optional[datetime] = Field(default=None, sa_type=UTCDateTime)
+    created_at: datetime = Field(default_factory=utcnow, sa_type=UTCDateTime)
+    updated_at: datetime = Field(default_factory=utcnow, sa_type=UTCDateTime)
 
 
 class UserSession(SQLModel, table=True):
@@ -174,7 +199,7 @@ class UserSession(SQLModel, table=True):
     token_hash: str = Field(index=True, unique=True)
     ip_address: str = ""
     user_agent: str = ""
-    expires_at: datetime = Field(index=True)
+    expires_at: datetime = Field(index=True, sa_type=UTCDateTime)
     revoked: bool = Field(default=False)
-    created_at: datetime = Field(default_factory=utcnow)
-    last_used_at: datetime = Field(default_factory=utcnow)
+    created_at: datetime = Field(default_factory=utcnow, sa_type=UTCDateTime)
+    last_used_at: datetime = Field(default_factory=utcnow, sa_type=UTCDateTime)

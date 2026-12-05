@@ -266,6 +266,8 @@ function FilesContent() {
                       {item.type === "file" && rtId && (
                         <a
                           href={api.downloadUrl(rtId, item.path)}
+                          download={item.name}
+                          rel="noopener noreferrer"
                           className="inline-flex items-center gap-1 rounded border border-slate-700 px-2 py-1 text-slate-300 hover:bg-slate-800"
                         >
                           <Download className="h-3 w-3" />

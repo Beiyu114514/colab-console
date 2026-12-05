@@ -7,8 +7,9 @@ from app.core.config import get_settings
 from app.core.crypto import get_vault
 from app.core.db import get_engine
 from app.core.events import event_bus
-from app.models.entities import AlertEvent, AlertRule, RuntimeRecord, utcnow
+from app.models.entities import Deployment, RuntimeRecord, utcnow
 from app.providers.base import ColabAPIError, ColabControlProvider
+from app.services.alert_service import trigger_alert
 from app.services.auth_service import get_valid_access_token
 
 
@@ -32,6 +33,45 @@ def compute_ttl_seconds(dt: Optional[datetime]) -> Optional[int]:
     return int((dt - utcnow()).total_seconds())
 
 
+async def mark_runtime_deployments_lost(
+    session: Session,
+    runtime: RuntimeRecord,
+    reason: str = "Associated Colab runtime became unreachable or was reclaimed.",
+) -> list[Deployment]:
+    deps = list(
+        session.exec(
+            select(Deployment).where(
+                Deployment.runtime_id == runtime.id,
+                Deployment.status.in_(["PENDING", "SYNCING", "BUILDING", "RUNNING"]),  # type: ignore[attr-defined]
+            )
+        ).all()
+    )
+    if not deps:
+        return []
+    now = utcnow()
+    for dep in deps:
+        dep.status = "LOST"
+        dep.health_status = "unknown"
+        dep.error_message = reason
+        dep.finished_at = dep.finished_at or now
+        dep.updated_at = now
+        session.add(dep)
+    session.commit()
+    for dep in deps:
+        await event_bus.publish_global(
+            "deployment_updated",
+            {
+                "deployment_id": dep.id,
+                "project_id": dep.project_id,
+                "runtime_id": dep.runtime_id,
+                "status": dep.status,
+                "health_status": dep.health_status,
+                "public_url": dep.public_url,
+            },
+        )
+    return deps
+
+
 async def refresh_single_runtime_token(
     session: Session,
     runtime: RuntimeRecord,
@@ -50,7 +90,15 @@ async def refresh_single_runtime_token(
             runtime.updated_at = utcnow()
             session.add(runtime)
             session.commit()
-            await _record_runtime_lost_alert(session, runtime)
+            await mark_runtime_deployments_lost(session, runtime)
+            await trigger_alert(
+                session,
+                rule_type="RUNTIME_LOST",
+                severity="critical",
+                title=f"运行时失联或已被回收: {runtime.display_name or runtime.resource_name}",
+                detail=runtime.last_error,
+                runtime_id=runtime.id,
+            )
             await event_bus.publish_global(
                 "runtime_lost",
                 {"runtime_id": runtime.id, "resource_name": runtime.resource_name},
@@ -87,25 +135,6 @@ async def refresh_single_runtime_token(
         },
     )
     return runtime
-
-
-async def _record_runtime_lost_alert(session: Session, runtime: RuntimeRecord) -> None:
-    rule = session.exec(
-        select(AlertRule).where(AlertRule.rule_type == "RUNTIME_LOST", AlertRule.enabled == True)  # noqa: E712
-    ).first()
-    ev = AlertEvent(
-        rule_id=rule.id if rule else None,
-        severity="critical",
-        rule_type="RUNTIME_LOST",
-        title=f"运行时失联或已被回收: {runtime.display_name or runtime.resource_name}",
-        detail=runtime.last_error,
-        runtime_id=runtime.id,
-    )
-    session.add(ev)
-    if rule:
-        rule.last_triggered_at = utcnow()
-        session.add(rule)
-    session.commit()
 
 
 async def run_token_refresh_pass(

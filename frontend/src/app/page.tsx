@@ -12,7 +12,7 @@ import {
   Rocket,
   Square,
 } from "lucide-react";
-import { api, sseUrl } from "@/lib/api";
+import { api, safeExternalHttpUrl, sseUrl } from "@/lib/api";
 import type {
   AlertEvent,
   DashboardSummary,
@@ -314,7 +314,9 @@ export default function DashboardPage() {
                   </td>
                 </tr>
               ) : (
-                deployments.map((dep) => (
+                deployments.map((dep) => {
+                  const safePublicUrl = safeExternalHttpUrl(dep.public_url);
+                  return (
                   <tr key={dep.id} className="hover:bg-slate-800/30">
                     <td className="px-5 py-3 font-medium text-slate-200">
                       <Link
@@ -334,14 +336,14 @@ export default function DashboardPage() {
                       <StatusBadge value={dep.status} />
                     </td>
                     <td className="px-4 py-3">
-                      {dep.public_url ? (
+                      {safePublicUrl ? (
                         <a
-                          href={dep.public_url}
+                          href={safePublicUrl}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           className="inline-flex items-center gap-1 font-mono text-cyan-400 hover:underline"
                         >
-                          {dep.public_url}
+                          {safePublicUrl}
                           <ExternalLink className="h-3 w-3" />
                         </a>
                       ) : (
@@ -371,7 +373,8 @@ export default function DashboardPage() {
                       </div>
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>

@@ -19,14 +19,16 @@ def get_engine():
             file_part = db_url.replace("sqlite:///", "", 1)
             if file_part and file_part != ":memory:":
                 Path(file_part).parent.mkdir(parents=True, exist_ok=True)
-            connect_args = {"check_same_thread": False}
+            connect_args = {"check_same_thread": False, "timeout": 15.0}
         _engine = create_engine(db_url, echo=False, connect_args=connect_args)
         if db_url.startswith("sqlite"):
             @event.listens_for(_engine, "connect")
             def _set_sqlite_pragma(dbapi_connection, _connection_record):
                 cursor = dbapi_connection.cursor()
                 cursor.execute("PRAGMA journal_mode=WAL;")
+                cursor.execute("PRAGMA busy_timeout=5000;")
                 cursor.execute("PRAGMA foreign_keys=ON;")
+                cursor.execute("PRAGMA synchronous=NORMAL;")
                 cursor.close()
     return _engine
 
