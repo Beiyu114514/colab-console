@@ -1,10 +1,13 @@
 import asyncio
 import json
-import shlex
+from pathlib import Path, PurePosixPath
+import re
 from typing import Optional
+from urllib.parse import urlparse
 
 from sqlmodel import Session, select
 
+from app.core.config import get_settings
 from app.core.crypto import get_vault
 from app.core.db import get_engine
 from app.core.events import event_bus
@@ -15,6 +18,220 @@ from app.providers.registry import registry
 from app.services.alert_service import trigger_alert
 from app.services.monitor import build_runtime_connection, sample_runtime
 from app.services.scheduler import select_or_provision_runtime
+
+_SCP_GIT_URL_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[A-Za-z0-9._/@~+-]+$")
+_GIT_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/@+-]+$")
+_CLOUD_BUCKET_URI_RE = re.compile(r"^(s3|gs)://[A-Za-z0-9][A-Za-z0-9._-]{1,62}(/[^\x00-\x1f\x7f]*)?$")
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def validate_git_repo_url(repo_url: str) -> str:
+    clean = repo_url.strip()
+    if not clean or clean.startswith("-") or _has_control_chars(clean) or any(ch.isspace() for ch in clean):
+        raise ColabAPIError(
+            "Invalid Git repository URL.",
+            status_code=400,
+            reason="INVALID_GIT_URL",
+        )
+    if _SCP_GIT_URL_RE.match(clean):
+        return clean
+    parsed = urlparse(clean)
+    if parsed.scheme in ("https", "http", "ssh") and parsed.netloc:
+        return clean
+    raise ColabAPIError(
+        "Invalid Git repository URL. Only https://, http://, ssh://, or git@host:path URLs are allowed.",
+        status_code=400,
+        reason="INVALID_GIT_URL",
+    )
+
+
+def validate_git_branch(branch: str) -> str:
+    clean = (branch or "main").strip() or "main"
+    if (
+        clean.startswith("-")
+        or clean.startswith("/")
+        or clean.endswith("/")
+        or ".." in clean
+        or "@{" in clean
+        or _has_control_chars(clean)
+        or not _GIT_BRANCH_RE.match(clean)
+    ):
+        raise ColabAPIError(
+            "Invalid Git branch name.",
+            status_code=400,
+            reason="INVALID_GIT_BRANCH",
+        )
+    return clean
+
+
+def validate_checkpoint_dir(checkpoint_dir: Optional[str]) -> str:
+    clean = (checkpoint_dir or "").strip()
+    if not clean:
+        return ""
+    if (
+        clean.startswith("/")
+        or clean.startswith("\\")
+        or "\\" in clean
+        or ":" in clean
+        or _has_control_chars(clean)
+    ):
+        raise ColabAPIError(
+            "checkpoint_dir must be a safe relative subdirectory inside the project workspace.",
+            status_code=400,
+            reason="INVALID_CHECKPOINT_DIR",
+        )
+    parts = PurePosixPath(clean).parts
+    if not parts or any(p in ("..", "/", "") for p in parts) or parts == (".",):
+        raise ColabAPIError(
+            "checkpoint_dir must not contain path traversal segments ('..').",
+            status_code=400,
+            reason="INVALID_CHECKPOINT_DIR",
+        )
+    return PurePosixPath(*parts).as_posix()
+
+
+def validate_checkpoint_target_uri(target_uri: Optional[str]) -> str:
+    clean = (target_uri or "").strip()
+    if not clean:
+        return ""
+    if clean.startswith("-") or _has_control_chars(clean):
+        raise ColabAPIError(
+            "Invalid checkpoint_target_uri.",
+            status_code=400,
+            reason="INVALID_CHECKPOINT_TARGET",
+        )
+    if clean.startswith(("s3://", "gs://")):
+        if not _CLOUD_BUCKET_URI_RE.match(clean) or ".." in PurePosixPath(urlparse(clean).path).parts:
+            raise ColabAPIError(
+                "Invalid cloud checkpoint URI (expected s3://bucket/path or gs://bucket/path).",
+                status_code=400,
+                reason="INVALID_CHECKPOINT_TARGET",
+            )
+        return clean
+    if clean.startswith(("/content/", "/tmp/colab_checkpoints/")):
+        parts = PurePosixPath(clean).parts
+        if ".." in parts:
+            raise ColabAPIError(
+                "checkpoint_target_uri must not contain path traversal segments ('..').",
+                status_code=400,
+                reason="INVALID_CHECKPOINT_TARGET",
+            )
+        return PurePosixPath(*parts).as_posix()
+    raise ColabAPIError(
+        "Invalid checkpoint_target_uri. Allowed prefixes: s3://, gs://, /content/, or /tmp/colab_checkpoints/.",
+        status_code=400,
+        reason="INVALID_CHECKPOINT_TARGET",
+    )
+
+
+def _resolve_checkpoint_target(
+    target_uri: str,
+    provider_mode: str,
+    runtime_resource: str,
+    project_slug: str,
+) -> str:
+    raw = target_uri.strip() or f"/tmp/colab_checkpoints/{project_slug}"
+    validated = validate_checkpoint_target_uri(raw)
+    if validated.startswith(("s3://", "gs://")) or provider_mode != "mock":
+        return validated
+
+    mock_root = Path(get_settings().mock_root_dir).resolve()
+    rid = runtime_resource.split("/")[-1]
+    if validated.startswith("/content/"):
+        rel = validated.lstrip("/")
+        resolved = (mock_root / rid / rel).resolve()
+    else:
+        rel = validated.removeprefix("/tmp/colab_checkpoints/").lstrip("/")
+        resolved = (mock_root / "_checkpoints" / rel).resolve()
+
+    if resolved != mock_root and mock_root not in resolved.parents:
+        raise ColabAPIError(
+            "Resolved mock checkpoint path escapes sandbox root.",
+            status_code=400,
+            reason="INVALID_CHECKPOINT_TARGET",
+        )
+    return str(resolved)
+
+
+def _build_git_sync_script(workdir: str, repo_url: str, branch: str) -> str:
+    safe_repo = validate_git_repo_url(repo_url)
+    safe_branch = validate_git_branch(branch)
+    cfg_json = json.dumps({"wd": workdir, "repo": safe_repo, "branch": safe_branch})
+    return (
+        "import json, os, subprocess, sys\n"
+        f"cfg = json.loads({cfg_json!r})\n"
+        "wd = cfg['wd']\n"
+        "repo = cfg['repo']\n"
+        "branch = cfg['branch']\n"
+        "def _run(args):\n"
+        "    r = subprocess.run(args, shell=False, capture_output=True, text=True)\n"
+        "    if r.stdout:\n"
+        "        print(r.stdout, end='')\n"
+        "    if r.stderr:\n"
+        "        print(r.stderr, end='', file=sys.stderr)\n"
+        "    if r.returncode != 0:\n"
+        "        sys.exit(r.returncode)\n"
+        "if os.path.isdir(os.path.join(wd, '.git')):\n"
+        "    _run(['git', '-C', wd, 'fetch', 'origin'])\n"
+        "    _run(['git', '-C', wd, 'checkout', branch])\n"
+        "    _run(['git', '-C', wd, 'pull', '--ff-only', 'origin', '--', branch])\n"
+        "else:\n"
+        "    _run(['git', 'clone', '--depth', '1', '--branch', branch, '--', repo, wd])\n"
+    )
+
+
+def _build_checkpoint_restore_script(workdir: str, checkpoint_dir: str, target_uri: str) -> str:
+    safe_dir = validate_checkpoint_dir(checkpoint_dir)
+    cfg_json = json.dumps({"wd": workdir, "ckpt_dir": safe_dir, "src": target_uri})
+    return (
+        "import json, os, shutil, subprocess\n"
+        f"cfg = json.loads({cfg_json!r})\n"
+        "wd_real = os.path.realpath(cfg['wd'])\n"
+        "dst = os.path.realpath(os.path.join(wd_real, cfg['ckpt_dir']))\n"
+        "if os.path.commonpath([wd_real, dst]) != wd_real:\n"
+        "    raise ValueError('Checkpoint directory escapes project workspace')\n"
+        "src = cfg['src']\n"
+        "if src.startswith('s3://'):\n"
+        "    os.makedirs(dst, exist_ok=True)\n"
+        "    subprocess.check_call(['aws', 's3', 'sync', src, dst], shell=False)\n"
+        "    print('[CKPT] Restored checkpoint directory from', src)\n"
+        "elif src.startswith('gs://'):\n"
+        "    os.makedirs(dst, exist_ok=True)\n"
+        "    subprocess.check_call(['gsutil', '-m', 'rsync', '-r', src, dst], shell=False)\n"
+        "    print('[CKPT] Restored checkpoint directory from', src)\n"
+        "elif os.path.isdir(src):\n"
+        "    shutil.copytree(src, dst, dirs_exist_ok=True)\n"
+        "    print('[CKPT] Restored checkpoint directory from', src)\n"
+        "else:\n"
+        "    print('[CKPT] Remote checkpoint path not present, starting fresh:', src)\n"
+    )
+
+
+def _build_checkpoint_sync_script(workdir: str, checkpoint_dir: str, target_uri: str) -> str:
+    safe_dir = validate_checkpoint_dir(checkpoint_dir)
+    cfg_json = json.dumps({"wd": workdir, "ckpt_dir": safe_dir, "dst": target_uri})
+    return (
+        "import json, os, shutil, subprocess\n"
+        f"cfg = json.loads({cfg_json!r})\n"
+        "wd_real = os.path.realpath(cfg['wd'])\n"
+        "src = os.path.realpath(os.path.join(wd_real, cfg['ckpt_dir']))\n"
+        "if os.path.commonpath([wd_real, src]) != wd_real:\n"
+        "    raise ValueError('Checkpoint directory escapes project workspace')\n"
+        "if not os.path.exists(src):\n"
+        "    raise FileNotFoundError(f'Checkpoint dir not found: {src}')\n"
+        "dst = cfg['dst']\n"
+        "if dst.startswith('s3://'):\n"
+        "    subprocess.check_call(['aws', 's3', 'sync', src, dst], shell=False)\n"
+        "elif dst.startswith('gs://'):\n"
+        "    subprocess.check_call(['gsutil', '-m', 'rsync', '-r', src, dst], shell=False)\n"
+        "else:\n"
+        "    os.makedirs(dst, exist_ok=True)\n"
+        "    shutil.copytree(src, dst, dirs_exist_ok=True)\n"
+        "print(f'Synced {src} -> {dst}')\n"
+    )
 
 # Injected into the Colab runtime to run JOB / SERVICE workloads detached from the Jupyter kernel
 RUNNER_DAEMON_SCRIPT = r"""#!/usr/bin/env python3
@@ -236,12 +453,34 @@ async def deploy_project(
     project: Project,
     req: DeployRequestIn,
 ) -> Deployment:
+    if registry.mode == "mock" and not get_settings().allow_mock_local_exec:
+        raise ColabAPIError(
+            "Local workload deployment in mock mode is disabled. "
+            "Set ALLOW_MOCK_LOCAL_EXEC=true only in trusted local development environments.",
+            status_code=403,
+            reason="MOCK_LOCAL_EXEC_DISABLED",
+        )
+    if project.source_type == "GIT" and project.repo_url.strip():
+        validate_git_repo_url(project.repo_url)
+        validate_git_branch(project.branch)
+    if project.checkpoint_dir:
+        validate_checkpoint_dir(project.checkpoint_dir)
+    if project.checkpoint_target_uri:
+        validate_checkpoint_target_uri(project.checkpoint_target_uri)
+
     rt, reason = await select_or_provision_runtime(
         session=session,
         project=project,
         explicit_runtime_id=req.runtime_id,
         force_new=req.force_new_runtime,
     )
+    if rt.provider_mode == "mock" and not get_settings().allow_mock_local_exec:
+        raise ColabAPIError(
+            "Local workload deployment in mock mode is disabled. "
+            "Set ALLOW_MOCK_LOCAL_EXEC=true only in trusted local development environments.",
+            status_code=403,
+            reason="MOCK_LOCAL_EXEC_DISABLED",
+        )
 
     dep = Deployment(
         project_id=project.id,
@@ -302,20 +541,10 @@ async def _execute_deployment_pipeline(deployment_id: str, restore_checkpoint: b
                 )
                 await event_bus.publish_log_line(dep.id, "[SYNC] Uploaded inline script -> main.py\n")
             elif project.source_type == "GIT" and project.repo_url.strip():
-                repo_q = shlex.quote(project.repo_url.strip())
-                branch_q = shlex.quote(project.branch.strip() or "main")
-                wd_q = shlex.quote(paths["os_workdir"])
-                git_code = (
-                    "import os, subprocess, sys\n"
-                    f"wd = {paths['os_workdir']!r}\n"
-                    "if os.path.isdir(os.path.join(wd, '.git')):\n"
-                    f"    cmd = f'git -C {wd_q} fetch origin && git -C {wd_q} checkout {branch_q} && git -C {wd_q} pull --ff-only origin {branch_q}'\n"
-                    "else:\n"
-                    f"    cmd = f'git clone --depth 1 -b {branch_q} {repo_q} {wd_q}'\n"
-                    "r = subprocess.run(cmd, shell=True, capture_output=True, text=True)\n"
-                    "print(r.stdout)\n"
-                    "print(r.stderr, file=sys.stderr)\n"
-                    "sys.exit(r.returncode)\n"
+                git_code = _build_git_sync_script(
+                    paths["os_workdir"],
+                    project.repo_url,
+                    project.branch,
                 )
                 res = await jupyter.execute_python(conn, git_code, timeout_seconds=120.0)
                 if res.stdout:
@@ -327,19 +556,25 @@ async def _execute_deployment_pipeline(deployment_id: str, restore_checkpoint: b
 
             # 2. Optional checkpoint restore
             if restore_checkpoint and project.checkpoint_dir and project.checkpoint_target_uri:
-                restore_code = (
-                    "import os, shutil\n"
-                    f"src = {project.checkpoint_target_uri!r}\n"
-                    f"dst = os.path.join({paths['os_workdir']!r}, {project.checkpoint_dir!r})\n"
-                    "if os.path.isdir(src):\n"
-                    "    shutil.copytree(src, dst, dirs_exist_ok=True)\n"
-                    "    print('[CKPT] Restored checkpoint directory from', src)\n"
-                    "else:\n"
-                    "    print('[CKPT] Remote checkpoint path not present, starting fresh:', src)\n"
+                restore_src = _resolve_checkpoint_target(
+                    project.checkpoint_target_uri,
+                    rt.provider_mode,
+                    rt.resource_name,
+                    project.slug,
+                )
+                restore_code = _build_checkpoint_restore_script(
+                    paths["os_workdir"],
+                    project.checkpoint_dir,
+                    restore_src,
                 )
                 r_res = await jupyter.execute_python(conn, restore_code, timeout_seconds=60.0)
                 if r_res.stdout:
                     await event_bus.publish_log_line(dep.id, r_res.stdout)
+                if r_res.exit_code != 0:
+                    raise ColabAPIError(
+                        f"Checkpoint restore failed: {r_res.stderr or r_res.error_value}",
+                        status_code=500,
+                    )
 
             # 3. Upload runner_daemon.py and single-use cfg JSON
             await jupyter.upload_file(conn, paths["j_daemon"], RUNNER_DAEMON_SCRIPT.encode("utf-8"))
@@ -519,32 +754,25 @@ async def sync_deployment_checkpoint(session: Session, dep: Deployment) -> dict[
     rt = session.get(RuntimeRecord, dep.runtime_id)
     if not project or not rt or rt.status != "READY":
         raise ColabAPIError("Associated runtime is not ready for checkpoint sync.", status_code=400)
+    if rt.provider_mode == "mock" and not get_settings().allow_mock_local_exec:
+        raise ColabAPIError(
+            "Local checkpoint sync in mock mode is disabled. "
+            "Set ALLOW_MOCK_LOCAL_EXEC=true only in trusted local development environments.",
+            status_code=403,
+            reason="MOCK_LOCAL_EXEC_DISABLED",
+        )
     if not project.checkpoint_dir:
         raise ColabAPIError("Project has no checkpoint_dir configured.", status_code=400)
 
     jupyter = registry.get_jupyter(rt.provider_mode)
     conn = build_runtime_connection(rt)
-    target = project.checkpoint_target_uri or f"/tmp/colab_checkpoints/{project.slug}"
-    if rt.provider_mode == "mock" and target.startswith("/content/"):
-        from app.core.config import get_settings
-
-        rid = rt.resource_name.split("/")[-1]
-        target = f"{get_settings().mock_root_dir.rstrip('/')}/{rid}/{target.lstrip('/')}"
-
-    sync_code = (
-        "import os, shutil, subprocess\n"
-        f"src = os.path.join({dep.workdir!r}, {project.checkpoint_dir!r})\n"
-        f"dst = {target!r}\n"
-        "if not os.path.exists(src):\n"
-        "    raise FileNotFoundError(f'Checkpoint dir not found: {src}')\n"
-        "if dst.startswith('s3://') or dst.startswith('gs://'):\n"
-        "    tool = 'aws s3 sync' if dst.startswith('s3://') else 'gsutil -m rsync -r'\n"
-        "    subprocess.check_call(f'{tool} {src} {dst}', shell=True)\n"
-        "else:\n"
-        "    os.makedirs(dst, exist_ok=True)\n"
-        "    shutil.copytree(src, dst, dirs_exist_ok=True)\n"
-        "print(f'Synced {src} -> {dst}')\n"
+    target = _resolve_checkpoint_target(
+        project.checkpoint_target_uri,
+        rt.provider_mode,
+        rt.resource_name,
+        project.slug,
     )
+    sync_code = _build_checkpoint_sync_script(dep.workdir, project.checkpoint_dir, target)
     res = await jupyter.execute_python(conn, sync_code, timeout_seconds=120.0)
     if res.exit_code != 0:
         raise ColabAPIError(f"Checkpoint sync failed: {res.stderr or res.stdout}", status_code=500)

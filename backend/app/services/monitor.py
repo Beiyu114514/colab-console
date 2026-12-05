@@ -176,7 +176,10 @@ async def sample_runtime(session: Session, runtime: RuntimeRecord) -> Optional[M
 
     try:
         kernels = await jupyter.list_kernels(conn)
-        exec_res = await jupyter.execute_python(conn, RUNTIME_PROBE_SCRIPT, timeout_seconds=15.0)
+        if runtime.provider_mode == "mock" and not get_settings().allow_mock_local_exec:
+            exec_res = None
+        else:
+            exec_res = await jupyter.execute_python(conn, RUNTIME_PROBE_SCRIPT, timeout_seconds=15.0)
     except ColabAPIError as exc:
         if exc.status_code == 404:
             # Try one silent token refresh before declaring runtime lost
@@ -186,7 +189,10 @@ async def sample_runtime(session: Session, runtime: RuntimeRecord) -> Optional[M
                 return None
             conn = build_runtime_connection(runtime)
             kernels = await jupyter.list_kernels(conn)
-            exec_res = await jupyter.execute_python(conn, RUNTIME_PROBE_SCRIPT, timeout_seconds=15.0)
+            if runtime.provider_mode == "mock" and not get_settings().allow_mock_local_exec:
+                exec_res = None
+            else:
+                exec_res = await jupyter.execute_python(conn, RUNTIME_PROBE_SCRIPT, timeout_seconds=15.0)
         else:
             runtime.last_error = exc.message
             runtime.updated_at = utcnow()
@@ -195,7 +201,7 @@ async def sample_runtime(session: Session, runtime: RuntimeRecord) -> Optional[M
             return None
 
     payload: dict[str, Any] = {}
-    if exec_res.stdout.strip():
+    if exec_res and exec_res.stdout.strip():
         try:
             payload = json.loads(exec_res.stdout.strip().splitlines()[-1])
         except Exception:

@@ -20,6 +20,7 @@ def app_factory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     db_file = data_dir / "test.db"
 
     monkeypatch.setenv("COLAB_CONSOLE_MODE", "mock")
+    monkeypatch.setenv("ALLOW_MOCK_LOCAL_EXEC", "true")
     monkeypatch.setenv("DATA_DIR", str(data_dir))
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file}")
     monkeypatch.setenv("MOCK_ROOT_DIR", str(mock_root))

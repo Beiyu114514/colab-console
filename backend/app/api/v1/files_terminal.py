@@ -6,8 +6,14 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlmodel import Session
 
+from app.core.config import get_settings
 from app.core.db import get_engine, get_session
-from app.core.security import authenticate_websocket_user, require_operator, require_viewer
+from app.core.security import (
+    authenticate_websocket_user,
+    is_allowed_websocket_origin,
+    require_operator,
+    require_viewer,
+)
 from app.models.entities import RuntimeRecord, User
 from app.models.schemas import FileEntryOut
 from app.providers.base import ColabAPIError
@@ -109,6 +115,9 @@ async def download_runtime_file(
 
 @router.websocket("/runtimes/{runtime_id}/terminal")
 async def runtime_terminal_ws(websocket: WebSocket, runtime_id: str):
+    if not is_allowed_websocket_origin(websocket):
+        await websocket.close(code=4403, reason="Forbidden WebSocket origin")
+        return
     with Session(get_engine()) as session:
         user = authenticate_websocket_user(websocket, session, min_role="operator")
         if not user:
@@ -117,5 +126,11 @@ async def runtime_terminal_ws(websocket: WebSocket, runtime_id: str):
         rt = session.get(RuntimeRecord, runtime_id)
     if not rt or rt.status != "READY":
         await websocket.close(code=4404, reason="Runtime not ready")
+        return
+    if rt.provider_mode == "mock" and not get_settings().allow_mock_local_exec:
+        await websocket.close(
+            code=4403,
+            reason="Mock local terminal is disabled (ALLOW_MOCK_LOCAL_EXEC=false)",
+        )
         return
     await bridge_terminal_websocket(websocket, rt)

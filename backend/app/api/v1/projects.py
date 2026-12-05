@@ -25,6 +25,10 @@ from app.services.deployer import (
     read_deployment_log_chunk,
     stop_deployment,
     sync_deployment_checkpoint,
+    validate_checkpoint_dir,
+    validate_checkpoint_target_uri,
+    validate_git_branch,
+    validate_git_repo_url,
 )
 from app.services.runtime_service import slugify
 
@@ -91,6 +95,14 @@ async def create_project(
         idx += 1
         slug = f"{base_slug}-{idx}"
 
+    repo_url = body.repo_url.strip()
+    branch = body.branch.strip() or "main"
+    if body.source_type == "GIT" and repo_url:
+        repo_url = validate_git_repo_url(repo_url)
+        branch = validate_git_branch(branch)
+    checkpoint_dir = validate_checkpoint_dir(body.checkpoint_dir)
+    checkpoint_target_uri = validate_checkpoint_target_uri(body.checkpoint_target_uri)
+
     vault = get_vault()
     project = Project(
         name=body.name.strip(),
@@ -98,8 +110,8 @@ async def create_project(
         description=body.description.strip(),
         kind=body.kind,
         source_type=body.source_type,
-        repo_url=body.repo_url.strip(),
-        branch=body.branch.strip() or "main",
+        repo_url=repo_url,
+        branch=branch,
         inline_script=body.inline_script,
         install_cmd=body.install_cmd.strip(),
         start_cmd=body.start_cmd.strip(),
@@ -111,8 +123,8 @@ async def create_project(
         health_port=body.health_port,
         health_path=body.health_path or "/health",
         enable_tunnel=body.enable_tunnel,
-        checkpoint_dir=body.checkpoint_dir.strip(),
-        checkpoint_target_uri=body.checkpoint_target_uri.strip(),
+        checkpoint_dir=checkpoint_dir,
+        checkpoint_target_uri=checkpoint_target_uri,
         enc_env_json=vault.encrypt_json(body.env_vars) if body.env_vars else "",
     )
     session.add(project)
@@ -148,6 +160,11 @@ async def update_project(
     env_vars = data.pop("env_vars", None)
     for k, v in data.items():
         setattr(project, k, v)
+    if project.source_type == "GIT" and (project.repo_url or "").strip():
+        project.repo_url = validate_git_repo_url(project.repo_url)
+        project.branch = validate_git_branch(project.branch or "main")
+    project.checkpoint_dir = validate_checkpoint_dir(project.checkpoint_dir)
+    project.checkpoint_target_uri = validate_checkpoint_target_uri(project.checkpoint_target_uri)
     if env_vars is not None:
         vault = get_vault()
         existing = vault.decrypt_json(project.enc_env_json) if project.enc_env_json else {}

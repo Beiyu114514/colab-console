@@ -1,4 +1,3 @@
-from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
@@ -70,34 +69,75 @@ def hash_token(raw_token: str) -> str:
 
 
 class LoginRateLimiter:
-    """In-memory brute-force guard keyed by (ip, username)."""
+    """Bounded in-memory brute-force guard keyed by (ip, username) and per-IP spray bucket."""
 
     def __init__(self) -> None:
-        self._failures: dict[str, list[float]] = defaultdict(list)
+        self._failures: dict[str, list[float]] = {}
 
-    def _prune(self, key: str, window_seconds: int) -> list[float]:
-        now = time.monotonic()
-        kept = [ts for ts in self._failures[key] if now - ts < window_seconds]
-        self._failures[key] = kept
+    def _prune(self, key: str, window_seconds: int, now: Optional[float] = None) -> list[float]:
+        cur = time.monotonic() if now is None else now
+        existing = self._failures.get(key)
+        if not existing:
+            self._failures.pop(key, None)
+            return []
+        kept = [ts for ts in existing if cur - ts < window_seconds]
+        if kept:
+            self._failures[key] = kept
+        else:
+            self._failures.pop(key, None)
         return kept
+
+    def _enforce_capacity(self, window_seconds: int, max_keys: int, now: float) -> None:
+        if len(self._failures) < max_keys:
+            return
+        for k in list(self._failures.keys()):
+            self._prune(k, window_seconds, now=now)
+        if len(self._failures) < max_keys:
+            return
+        # Evict oldest buckets by most recent activity to keep memory strictly bounded
+        overflow = len(self._failures) - max_keys + 1
+        oldest_keys = sorted(
+            self._failures.keys(),
+            key=lambda k: self._failures[k][-1] if self._failures[k] else 0.0,
+        )[:overflow]
+        for k in oldest_keys:
+            self._failures.pop(k, None)
 
     def check_locked(self, ip: str, username: str) -> Optional[int]:
         settings = get_settings()
-        key = f"{ip}:{username.lower()}"
-        attempts = self._prune(key, settings.login_lockout_seconds)
-        if len(attempts) >= settings.login_max_attempts:
-            oldest = attempts[0]
-            remaining = int(settings.login_lockout_seconds - (time.monotonic() - oldest))
+        now = time.monotonic()
+        window = settings.login_lockout_seconds
+        user_key = f"user:{ip}:{username.lower()}"
+        ip_key = f"ip:{ip}"
+
+        user_attempts = self._prune(user_key, window, now=now)
+        if len(user_attempts) >= settings.login_max_attempts:
+            remaining = int(window - (now - user_attempts[0]))
             return max(1, remaining)
+
+        ip_limit = max(settings.login_max_attempts * 4, 20)
+        ip_attempts = self._prune(ip_key, window, now=now)
+        if len(ip_attempts) >= ip_limit:
+            remaining = int(window - (now - ip_attempts[0]))
+            return max(1, remaining)
+
         return None
 
     def record_failure(self, ip: str, username: str) -> None:
-        key = f"{ip}:{username.lower()}"
-        self._failures[key].append(time.monotonic())
+        settings = get_settings()
+        now = time.monotonic()
+        window = settings.login_lockout_seconds
+        max_keys = max(16, settings.login_rate_limit_max_keys)
+
+        for key in (f"user:{ip}:{username.lower()}", f"ip:{ip}"):
+            if key not in self._failures:
+                self._enforce_capacity(window, max_keys, now=now)
+            kept = self._prune(key, window, now=now)
+            kept.append(now)
+            self._failures[key] = kept
 
     def reset(self, ip: str, username: str) -> None:
-        key = f"{ip}:{username.lower()}"
-        self._failures.pop(key, None)
+        self._failures.pop(f"user:{ip}:{username.lower()}", None)
 
     def clear_all(self) -> None:
         self._failures.clear()
@@ -252,11 +292,25 @@ require_operator = require_role("operator")
 require_admin = require_role("admin")
 
 
+def is_allowed_websocket_origin(websocket: WebSocket) -> bool:
+    """Prevents Cross-Site WebSocket Hijacking (CSWSH) by validating the browser Origin header."""
+    origin = (websocket.headers.get("origin") or "").strip().rstrip("/")
+    if origin:
+        allowed = {o.strip().rstrip("/").lower() for o in get_settings().allowed_origins if o.strip()}
+        return origin.lower() in allowed
+    sec_fetch_site = (websocket.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site and sec_fetch_site not in ("same-origin", "same-site", "none"):
+        return False
+    return True
+
+
 def authenticate_websocket_user(
     websocket: WebSocket,
     session: Session,
     min_role: str = "operator",
 ) -> Optional[User]:
+    if not is_allowed_websocket_origin(websocket):
+        return None
     settings = get_settings()
     raw_token: Optional[str] = None
     auth_header = websocket.headers.get("authorization", "")

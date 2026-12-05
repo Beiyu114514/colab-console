@@ -12,6 +12,37 @@ import uuid
 from app.core.config import get_settings
 from app.providers.base import ColabAPIError, ExecResult, JupyterProxyProvider, RuntimeConnection
 
+_SAFE_PASSTHROUGH_ENV_KEYS = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "PYTHONUNBUFFERED",
+)
+
+
+def build_mock_subprocess_env(
+    root: Path,
+    cwd: Path,
+    extra: Optional[dict[str, str]] = None,
+) -> dict[str, str]:
+    """Constructs a minimal sanitized env for mock subprocesses so host secrets never leak."""
+    env: dict[str, str] = {}
+    for key in _SAFE_PASSTHROUGH_ENV_KEYS:
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+    env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    tmp_dir = root / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    env["HOME"] = str(cwd)
+    env["PWD"] = str(cwd)
+    env["TMPDIR"] = str(tmp_dir)
+    if extra:
+        env.update(extra)
+    return env
+
 
 class MockJupyterProxyProvider(JupyterProxyProvider):
     """
@@ -105,14 +136,26 @@ class MockJupyterProxyProvider(JupyterProxyProvider):
         kernel_id: Optional[str] = None,
         timeout_seconds: float = 60.0,
     ) -> ExecResult:
+        if not get_settings().allow_mock_local_exec:
+            raise ColabAPIError(
+                "Local code execution in mock mode is disabled. "
+                "Set ALLOW_MOCK_LOCAL_EXEC=true only in trusted local development environments.",
+                status_code=403,
+                reason="MOCK_LOCAL_EXEC_DISABLED",
+            )
         root = self._fs_root(conn)
         cwd = root / "content"
-        env = os.environ.copy()
-        env["COLAB_MOCK_ROOT"] = str(root)
-        env["COLAB_RUNTIME_ID"] = conn.runtime_id
-        env["COLAB_ACCELERATOR"] = conn.accelerator or "CPU"
-        env["COLAB_VARIANT"] = conn.variant
-        env["COLAB_SHAPE"] = conn.shape
+        env = build_mock_subprocess_env(
+            root,
+            cwd,
+            {
+                "COLAB_MOCK_ROOT": str(root),
+                "COLAB_RUNTIME_ID": conn.runtime_id,
+                "COLAB_ACCELERATOR": conn.accelerator or "CPU",
+                "COLAB_VARIANT": conn.variant,
+                "COLAB_SHAPE": conn.shape,
+            },
+        )
 
         proc = await asyncio.create_subprocess_exec(
             sys.executable,

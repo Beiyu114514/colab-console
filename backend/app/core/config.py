@@ -1,4 +1,5 @@
 from functools import lru_cache
+import ipaddress
 from pathlib import Path
 from typing import Literal
 
@@ -33,10 +34,12 @@ class Settings(BaseSettings):
     data_dir: str = "./data"
     database_url: str = "sqlite:///./data/colab_console.db"
     mock_root_dir: str = "/tmp/colab-console-mock"
+    allow_mock_local_exec: bool = False
 
     # Web & CORS
     frontend_url: str = "http://localhost:3000"
     cors_allow_origins: str = ""
+    trusted_proxies: str = ""
 
     # Authentication & RBAC (public server protection)
     session_cookie_name: str = "colab_console_session"
@@ -47,6 +50,7 @@ class Settings(BaseSettings):
     initial_admin_password: str = ""
     login_max_attempts: int = 5
     login_lockout_seconds: int = 60
+    login_rate_limit_max_keys: int = 10000
 
     # Background workers
     monitor_interval_seconds: int = 10
@@ -71,6 +75,26 @@ class Settings(BaseSettings):
         p = Path(self.data_dir)
         p.mkdir(parents=True, exist_ok=True)
         return p
+
+    @property
+    def trusted_proxy_networks(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+        networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+        for raw in self.trusted_proxies.split(","):
+            item = raw.strip()
+            if not item:
+                continue
+            try:
+                networks.append(ipaddress.ip_network(item, strict=False))
+            except ValueError:
+                continue
+        return networks
+
+    def is_trusted_proxy(self, ip_str: str) -> bool:
+        try:
+            addr = ipaddress.ip_address(ip_str.strip())
+        except ValueError:
+            return False
+        return any(addr in net for net in self.trusted_proxy_networks)
 
     @property
     def has_google_oauth_config(self) -> bool:

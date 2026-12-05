@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import signal
 import struct
 import termios
 
@@ -13,6 +14,7 @@ import websockets
 from app.core.config import get_settings
 from app.models.entities import RuntimeRecord
 from app.providers.base import RuntimeConnection
+from app.providers.mock_jupyter import build_mock_subprocess_env
 from app.providers.registry import registry
 from app.services.monitor import build_runtime_connection
 
@@ -61,28 +63,43 @@ async def _bridge_mock_pty(
     runtime: RuntimeRecord,
     conn: RuntimeConnection,
 ) -> None:
+    if not get_settings().allow_mock_local_exec:
+        await websocket.send_json(
+            {
+                "type": "output",
+                "data": (
+                    "\x1b[31m[Colab Console] Local PTY execution in mock mode is disabled "
+                    "(ALLOW_MOCK_LOCAL_EXEC=false).\x1b[0m\r\n"
+                ),
+            }
+        )
+        await websocket.close(code=4403, reason="Mock local terminal disabled")
+        return
+
     rid = runtime.resource_name.split("/")[-1]
     root = Path(get_settings().mock_root_dir) / rid
     cwd = root / "content"
     cwd.mkdir(parents=True, exist_ok=True)
 
     master_fd, slave_fd = pty.openpty()
-    env = os.environ.copy()
-    env.update(
+    env = build_mock_subprocess_env(
+        root,
+        cwd,
         {
             "TERM": "xterm-256color",
             "COLAB_MOCK_ROOT": str(root),
             "COLAB_RUNTIME_ID": runtime.id,
             "COLAB_ACCELERATOR": runtime.accelerator or "CPU",
             "PS1": f"\\[\x1b[36m\\]colab@{runtime.display_name or rid}\\[\x1b[0m\\]:\\[\x1b[34m\\]\\w\\[\x1b[0m\\]$ ",
-        }
+        },
     )
 
-    shell_bin = "/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh"
+    if os.path.exists("/bin/bash"):
+        shell_cmd = ["/bin/bash", "--norc", "--noprofile"]
+    else:
+        shell_cmd = ["/bin/sh"]
     proc = await asyncio.create_subprocess_exec(
-        shell_bin,
-        "--norc",
-        "--noprofile",
+        *shell_cmd,
         cwd=str(cwd),
         env=env,
         stdin=slave_fd,
@@ -147,11 +164,17 @@ async def _bridge_mock_pty(
         except OSError:
             pass
         if proc.returncode is None:
-            proc.terminate()
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                proc.terminate()
             try:
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
             except TimeoutError:
-                proc.kill()
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
 
 
 async def _bridge_live_colab_tty(websocket: WebSocket, conn: RuntimeConnection) -> None:

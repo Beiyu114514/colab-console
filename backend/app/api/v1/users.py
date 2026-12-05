@@ -1,6 +1,9 @@
+import ipaddress
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlmodel import Session, select
 
+from app.core.config import get_settings
 from app.core.db import get_session
 from app.core.security import (
     clear_session_cookie,
@@ -33,10 +36,30 @@ router = APIRouter(prefix="/api/v1/users", tags=["users-auth"])
 
 
 def _client_ip(request: Request) -> str:
+    peer_ip = request.client.host if request.client else "unknown"
+    settings = get_settings()
+    if not settings.is_trusted_proxy(peer_ip):
+        return peer_ip
+
     xff = request.headers.get("x-forwarded-for", "")
-    if xff:
-        return xff.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+    if not xff:
+        return peer_ip
+
+    valid_hops: list[str] = []
+    for raw in xff.split(","):
+        candidate = raw.strip()
+        if not candidate:
+            continue
+        try:
+            ipaddress.ip_address(candidate)
+        except ValueError:
+            continue
+        valid_hops.append(candidate)
+
+    for hop in reversed(valid_hops):
+        if not settings.is_trusted_proxy(hop):
+            return hop
+    return valid_hops[0] if valid_hops else peer_ip
 
 
 @router.get("/auth/status", response_model=ConsoleAuthStatusOut)
