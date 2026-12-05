@@ -1,41 +1,108 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
-import { KeyRound, Plus, Shield, Trash2, Users, X } from "lucide-react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import {
+  AlertCircle,
+  KeyRound,
+  Lock,
+  Plus,
+  RefreshCw,
+  Shield,
+  Trash2,
+  Users,
+} from "lucide-react";
+import { toast } from "sonner";
 import { api } from "@/lib/api";
 import type { ConsoleUser, UserRole } from "@/lib/types";
+import { cn } from "@/lib/utils";
 import { useAuth } from "@/components/AuthProvider";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { EmptyState } from "@/components/EmptyState";
+import { PageHeader } from "@/components/PageHeader";
+import { StatusBadge } from "@/components/StatusBadge";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Switch } from "@/components/ui/switch";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 
-const ROLE_DESC: { role: UserRole; label: string; scope: string; badge: string }[] = [
+const ROLE_DESC: { role: UserRole; label: string; scope: string }[] = [
   {
     role: "admin",
-    label: "Admin（超级管理员）",
+    label: "超级管理员",
     scope: "全部权限：多用户与权限管理、切换 Sandbox/Live 模式、Google OAuth 绑定、告警规则编辑",
-    badge: "bg-rose-500/15 text-rose-300 border-rose-500/30",
   },
   {
     role: "operator",
-    label: "Operator（运维 / 开发者）",
+    label: "运维 / 开发者",
     scope: "可创建/销毁算力运行时、管理与部署项目、备份 Checkpoint、上传删除文件、使用在线终端",
-    badge: "bg-blue-500/15 text-blue-300 border-blue-500/30",
   },
   {
     role: "viewer",
-    label: "Viewer（只读监控员）",
+    label: "只读监控员",
     scope: "仅可查看总览仪表盘、实时 GPU/显存曲线、算力状态、项目部署日志、浏览和下载产物",
-    badge: "bg-slate-600/20 text-slate-300 border-slate-600/40",
   },
 ];
 
 export default function UsersPage() {
   const { user: currentUser, hasRole, refreshAuth } = useAuth();
+  const isAdmin = hasRole("admin");
+
   const [users, setUsers] = useState<ConsoleUser[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+
   const [showCreate, setShowCreate] = useState(false);
+  const [creating, setCreating] = useState(false);
   const [resetTarget, setResetTarget] = useState<ConsoleUser | null>(null);
+  const resetTargetSnapshotRef = useRef<ConsoleUser | null>(null);
+  if (resetTarget) {
+    resetTargetSnapshotRef.current = resetTarget;
+  }
+  const displayResetTarget = resetTarget ?? resetTargetSnapshotRef.current;
   const [resetPassword, setResetPassword] = useState("");
+  const [resetting, setResetting] = useState(false);
+
+  const [deleteTarget, setDeleteTarget] = useState<ConsoleUser | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [demoteSelfRole, setDemoteSelfRole] = useState<UserRole | null>(null);
+  const [demoting, setDemoting] = useState(false);
+
   const [error, setError] = useState("");
   const [modalError, setModalError] = useState("");
-  const [notice, setNotice] = useState("");
 
   // Create form
   const [username, setUsername] = useState("");
@@ -43,25 +110,52 @@ export default function UsersPage() {
   const [password, setPassword] = useState("");
   const [role, setRole] = useState<UserRole>("operator");
 
-  const load = useCallback(async () => {
-    if (!hasRole("admin")) return;
-    try {
-      const list = await api.listUsers();
-      setUsers(list);
-      setError("");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "加载成员列表失败");
-    }
-  }, [hasRole]);
+  const load = useCallback(
+    async (manual = false) => {
+      if (!isAdmin) {
+        setLoading(false);
+        return;
+      }
+      if (manual) setRefreshing(true);
+      try {
+        const list = await api.listUsers();
+        setUsers(list);
+        setError("");
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "加载成员列表失败");
+      } finally {
+        setLoading(false);
+        if (manual) setRefreshing(false);
+      }
+    },
+    [isAdmin]
+  );
 
   useEffect(() => {
     load();
   }, [load]);
 
-  if (!hasRole("admin")) {
+  if (!isAdmin) {
     return (
-      <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-6 text-sm text-amber-200">
-        仅 <span className="font-mono font-semibold">admin</span> 管理员可以访问成员与权限管理页面。
+      <div className="space-y-6">
+        <PageHeader
+          title="成员与多用户权限管理"
+          description="基于角色的最小权限控制（RBAC）"
+        />
+        <EmptyState
+          icon={<Lock className="size-5" />}
+          title="需要管理员权限"
+          description={
+            <>
+              仅 <span className="font-mono text-foreground">admin</span> 管理员可以访问成员与权限管理页面。
+            </>
+          }
+          action={
+            <Button variant="outline" size="sm" asChild>
+              <Link href="/">返回总览仪表盘</Link>
+            </Button>
+          }
+        />
       </div>
     );
   }
@@ -69,7 +163,7 @@ export default function UsersPage() {
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     setModalError("");
-    setNotice("");
+    setCreating(true);
     try {
       await api.createUser({
         username: username.trim(),
@@ -78,16 +172,17 @@ export default function UsersPage() {
         role,
         is_active: true,
       });
+      toast.success(`新成员 @${username.trim()} 已创建`);
       setUsername("");
       setDisplayName("");
       setPassword("");
       setRole("operator");
-      setModalError("");
       setShowCreate(false);
-      setNotice("新成员账号已创建");
       await load();
     } catch (err) {
       setModalError(err instanceof Error ? err.message : "创建成员失败");
+    } finally {
+      setCreating(false);
     }
   };
 
@@ -95,344 +190,466 @@ export default function UsersPage() {
     e.preventDefault();
     if (!resetTarget) return;
     setModalError("");
-    setNotice("");
+    setResetting(true);
     try {
       await api.updateUser(resetTarget.id, { new_password: resetPassword });
-      setNotice(`已重置 ${resetTarget.username} 的密码并强制吊销其旧登录会话`);
-      setModalError("");
+      toast.success(`已重置 @${resetTarget.username} 的密码并吊销旧会话`);
       setResetTarget(null);
       setResetPassword("");
       await load();
     } catch (err) {
       setModalError(err instanceof Error ? err.message : "重置密码失败");
+    } finally {
+      setResetting(false);
+    }
+  };
+
+  const applyRoleChange = async (u: ConsoleUser, nextRole: UserRole) => {
+    const isSelf = currentUser?.id === u.id;
+    setError("");
+    try {
+      await api.updateUser(u.id, { role: nextRole });
+      toast.success(`已将 @${u.username} 角色更新为 ${nextRole}`);
+      if (isSelf) {
+        await refreshAuth();
+        if (nextRole !== "admin") return;
+      }
+      await load();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "修改角色失败";
+      setError(msg);
+      toast.error(msg);
+    }
+  };
+
+  const handleToggleActive = async (u: ConsoleUser, nextActive: boolean) => {
+    setError("");
+    try {
+      await api.updateUser(u.id, { is_active: nextActive });
+      toast.success(
+        nextActive
+          ? `已启用账号 @${u.username}`
+          : `已禁用账号 @${u.username} 并立即吊销会话`
+      );
+      await load();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "更新状态失败";
+      setError(msg);
+      toast.error(msg);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      await api.deleteUser(deleteTarget.id);
+      toast.success(`已永久删除账号 @${deleteTarget.username}`);
+      setDeleteTarget(null);
+      await load();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "删除失败";
+      setError(msg);
+      toast.error(msg);
+    } finally {
+      setDeleting(false);
     }
   };
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-100">
-            成员与多用户权限管理（RBAC）
-          </h1>
-          <p className="mt-1 text-sm text-slate-400">
-            为团队成员分配最小必要权限；禁用账号或重置密码会立即吊销对应用户的全端会话
-          </p>
-        </div>
-        <button
-          onClick={() => {
-            setModalError("");
-            setShowCreate(true);
-          }}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-500"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          新增成员
-        </button>
-      </div>
+      <PageHeader
+        title="成员与多用户权限管理"
+        description="为团队成员分配最小必要权限；禁用账号或重置密码将立即吊销对应用户的全端会话"
+        actions={
+          <>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => load(true)}
+              disabled={refreshing}
+            >
+              <RefreshCw
+                className={cn(
+                  "size-3.5",
+                  refreshing && "animate-spin motion-reduce:animate-none"
+                )}
+              />
+              刷新
+            </Button>
+            <Button
+              size="sm"
+              onClick={() => {
+                setModalError("");
+                setShowCreate(true);
+              }}
+            >
+              <Plus className="size-3.5" />
+              新增成员
+            </Button>
+          </>
+        }
+      />
 
-      {notice && (
-        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-300">
-          {notice}
-        </div>
-      )}
       {error && (
-        <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-300">
-          {error}
-        </div>
+        <Alert variant="destructive">
+          <AlertCircle className="size-4" />
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
       )}
 
-      {/* Role reference cards */}
+      {/* Role Reference Cards */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
         {ROLE_DESC.map((item) => (
-          <div
-            key={item.role}
-            className="rounded-xl border border-slate-800 bg-[#111827] p-4 text-xs"
-          >
-            <div className="flex items-center gap-2">
-              <Shield className="h-4 w-4 text-slate-400" />
-              <span className={`rounded border px-2 py-0.5 font-mono text-[11px] ${item.badge}`}>
-                {item.role.toUpperCase()}
-              </span>
-            </div>
-            <div className="mt-2 font-medium text-slate-200">{item.label}</div>
-            <p className="mt-1 leading-relaxed text-slate-400">{item.scope}</p>
-          </div>
+          <Card key={item.role}>
+            <CardHeader className="pb-2">
+              <div className="flex items-center gap-2">
+                <Shield className="size-4 text-muted-foreground" />
+                <StatusBadge value={item.role} showDot={false} />
+                <CardTitle className="text-xs font-medium text-foreground">
+                  {item.label}
+                </CardTitle>
+              </div>
+            </CardHeader>
+            <CardContent>
+              <p className="text-xs leading-relaxed text-muted-foreground text-pretty">
+                {item.scope}
+              </p>
+            </CardContent>
+          </Card>
         ))}
       </div>
 
       {/* Users Table */}
-      <div className="overflow-hidden rounded-xl border border-slate-800 bg-[#111827]">
-        <div className="flex items-center gap-2 border-b border-slate-800 px-5 py-3.5 text-sm font-semibold text-slate-100">
-          <Users className="h-4 w-4 text-blue-400" />
-          <span>控制台成员列表 ({users.length})</span>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-slate-800 bg-slate-900/50 text-slate-400">
-              <tr>
-                <th className="px-5 py-3 font-medium">用户</th>
-                <th className="px-4 py-3 font-medium">角色权限</th>
-                <th className="px-4 py-3 font-medium">账号状态</th>
-                <th className="px-4 py-3 font-medium">最近登录</th>
-                <th className="px-4 py-3 font-medium">创建来源</th>
-                <th className="px-5 py-3 text-right font-medium">操作</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800/80">
-              {users.map((u) => {
-                const isSelf = currentUser?.id === u.id;
-                return (
-                  <tr key={u.id} className="hover:bg-slate-800/30">
-                    <td className="px-5 py-3">
-                      <div className="font-medium text-slate-100">
-                        {u.display_name}
-                        {isSelf && (
-                          <span className="ml-2 rounded bg-blue-500/20 px-1.5 py-0.5 text-[10px] text-blue-300">
-                            当前账号
-                          </span>
-                        )}
-                      </div>
-                      <div className="font-mono text-[11px] text-slate-400">@{u.username}</div>
-                    </td>
-                    <td className="px-4 py-3">
-                      <select
-                        value={u.role}
-                        onChange={async (e) => {
-                          const nextRole = e.target.value as UserRole;
-                          setError("");
-                          setNotice("");
-                          try {
-                            await api.updateUser(u.id, { role: nextRole });
-                            setNotice(`已更新 ${u.username} 角色为 ${nextRole}`);
-                            if (isSelf) {
-                              await refreshAuth();
-                              if (nextRole !== "admin") {
-                                return;
-                              }
-                            }
-                            await load();
-                          } catch (err) {
-                            setError(err instanceof Error ? err.message : "修改角色失败");
-                          }
-                        }}
-                        className="rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-xs text-slate-200"
-                      >
-                        <option value="admin">admin</option>
-                        <option value="operator">operator</option>
-                        <option value="viewer">viewer</option>
-                      </select>
-                    </td>
-                    <td className="px-4 py-3">
-                      <label className="inline-flex cursor-pointer items-center gap-2">
-                        <input
-                          type="checkbox"
-                          checked={u.is_active}
-                          onChange={async (e) => {
-                            setError("");
-                            setNotice("");
-                            try {
-                              await api.updateUser(u.id, { is_active: e.target.checked });
-                              setNotice(
-                                e.target.checked
-                                  ? `已启用账号 ${u.username}`
-                                  : `已禁用账号 ${u.username} 并立即下线`
-                              );
-                              await load();
-                            } catch (err) {
-                              setError(err instanceof Error ? err.message : "更新状态失败");
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between space-y-0 border-b">
+          <div className="flex items-center gap-2">
+            <Users className="size-4 text-muted-foreground" />
+            <CardTitle>控制台成员列表</CardTitle>
+            <Badge variant="secondary" className="font-mono text-[11px] tabular-nums">
+              {users.length}
+            </Badge>
+          </div>
+          <CardDescription>修改角色或状态即时生效</CardDescription>
+        </CardHeader>
+        <CardContent className="p-0">
+          {loading ? (
+            <div className="space-y-3 p-5">
+              {Array.from({ length: 3 }).map((_, i) => (
+                <Skeleton key={i} className="h-11 w-full" />
+              ))}
+            </div>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow className="hover:bg-transparent">
+                  <TableHead className="pl-5">用户</TableHead>
+                  <TableHead>角色权限</TableHead>
+                  <TableHead>账号状态</TableHead>
+                  <TableHead>最近登录</TableHead>
+                  <TableHead>创建来源</TableHead>
+                  <TableHead className="pr-5 text-right">操作</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {users.map((u) => {
+                  const isSelf = currentUser?.id === u.id;
+                  return (
+                    <TableRow key={u.id}>
+                      <TableCell className="pl-5">
+                        <div className="flex items-center gap-2 font-medium text-foreground">
+                          <span>{u.display_name}</span>
+                          {isSelf && <Badge variant="info">当前账号</Badge>}
+                        </div>
+                        <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">
+                          @{u.username}
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <Select
+                          value={u.role}
+                          onValueChange={(val) => {
+                            const nextRole = val as UserRole;
+                            if (isSelf && nextRole !== "admin") {
+                              setDemoteSelfRole(nextRole);
+                            } else {
+                              void applyRoleChange(u, nextRole);
                             }
                           }}
-                          className="accent-emerald-500"
-                        />
-                        <span className={u.is_active ? "text-emerald-300" : "text-rose-300"}>
-                          {u.is_active ? "启用" : "已禁用"}
-                        </span>
-                      </label>
-                    </td>
-                    <td className="px-4 py-3 font-mono text-slate-400">
-                      {u.last_login_at ? new Date(u.last_login_at).toLocaleString() : "从未登录"}
-                    </td>
-                    <td className="px-4 py-3 font-mono text-slate-500">{u.created_by || "—"}</td>
-                    <td className="px-5 py-3 text-right">
-                      <div className="inline-flex items-center gap-2">
-                        <button
-                          onClick={() => {
-                            setModalError("");
-                            setResetTarget(u);
-                            setResetPassword("");
-                          }}
-                          className="inline-flex items-center gap-1 rounded border border-slate-700 px-2 py-1 text-slate-300 hover:bg-slate-800"
                         >
-                          <KeyRound className="h-3 w-3" />
-                          重置密码
-                        </button>
-                        {!isSelf && (
-                          <button
-                            onClick={async () => {
-                              if (!confirm(`确认永久删除账号 @${u.username}？`)) return;
-                              setError("");
-                              try {
-                                await api.deleteUser(u.id);
-                                setNotice(`已删除账号 @${u.username}`);
-                                await load();
-                              } catch (err) {
-                                setError(err instanceof Error ? err.message : "删除失败");
-                              }
-                            }}
-                            className="rounded border border-rose-500/30 p-1.5 text-rose-400 hover:bg-rose-500/10"
+                          <SelectTrigger
+                            aria-label={`修改 ${u.username} 的角色`}
+                            className="h-8 w-32 font-mono text-xs"
                           >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </div>
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="admin" className="font-mono">
+                              admin
+                            </SelectItem>
+                            <SelectItem value="operator" className="font-mono">
+                              operator
+                            </SelectItem>
+                            <SelectItem value="viewer" className="font-mono">
+                              viewer
+                            </SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex items-center gap-2">
+                          <Switch
+                            checked={u.is_active}
+                            disabled={isSelf}
+                            aria-label={`${u.is_active ? "禁用" : "启用"}账号 ${u.username}`}
+                            onCheckedChange={(checked) => handleToggleActive(u, checked)}
+                          />
+                          <span
+                            className={cn(
+                              "text-xs",
+                              u.is_active ? "text-emerald-400" : "text-red-400"
+                            )}
+                          >
+                            {u.is_active ? "启用" : "已禁用"}
+                          </span>
+                        </div>
+                      </TableCell>
+                      <TableCell className="font-mono tabular-nums text-muted-foreground">
+                        {u.last_login_at
+                          ? new Date(u.last_login_at).toLocaleString()
+                          : "从未登录"}
+                      </TableCell>
+                      <TableCell className="font-mono text-muted-foreground">
+                        {u.created_by || "—"}
+                      </TableCell>
+                      <TableCell className="pr-5 text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-7 px-2.5"
+                            onClick={() => {
+                              setModalError("");
+                              setResetTarget(u);
+                              setResetPassword("");
+                            }}
+                          >
+                            <KeyRound className="size-3" />
+                            重置密码
+                          </Button>
+                          {!isSelf && (
+                            <Button
+                              variant="outline"
+                              size="icon-sm"
+                              className="size-7 text-red-400 hover:border-destructive/40 hover:bg-destructive/10 hover:text-red-300"
+                              aria-label={`删除账号 ${u.username}`}
+                              onClick={() => setDeleteTarget(u)}
+                            >
+                              <Trash2 className="size-3.5" />
+                            </Button>
+                          )}
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          )}
+        </CardContent>
+      </Card>
 
-      {/* Create User Modal */}
-      {showCreate && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-xl border border-slate-700 bg-[#111827] p-6 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <h2 className="text-base font-semibold text-slate-100">新增控制台成员</h2>
-              <button
-                onClick={() => {
-                  setModalError("");
-                  setShowCreate(false);
-                }}
-                className="text-slate-400 hover:text-slate-200"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            {modalError && (
-              <div className="mt-4 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300">
-                {modalError}
-              </div>
-            )}
-            <form onSubmit={handleCreate} className="mt-4 space-y-4 text-xs">
-              <div>
-                <label className="mb-1 block text-slate-300">用户名 *</label>
-                <input
-                  required
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  placeholder="3-64 位字母/数字/._-"
-                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-slate-100"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-slate-300">显示名称</label>
-                <input
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                  placeholder="如：算法工程师张三"
-                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-slate-100"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-slate-300">初始密码 *（至少 8 位）</label>
-                <input
-                  required
-                  type="password"
-                  minLength={8}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-slate-100"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-slate-300">角色权限</label>
-                <select
-                  value={role}
-                  onChange={(e) => setRole(e.target.value as UserRole)}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-slate-100"
-                >
-                  <option value="operator">operator（运维/部署/终端）</option>
-                  <option value="viewer">viewer（只读监控与日志）</option>
-                  <option value="admin">admin（超级管理员）</option>
-                </select>
-              </div>
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowCreate(false)}
-                  className="rounded-lg border border-slate-700 px-4 py-2 text-slate-300 hover:bg-slate-800"
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  className="rounded-lg bg-blue-600 px-4 py-2 font-medium text-white hover:bg-blue-500"
-                >
-                  创建成员
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+      {/* Create User Dialog */}
+      <Dialog
+        open={showCreate}
+        onOpenChange={(open) => {
+          if (creating && !open) return;
+          setShowCreate(open);
+          if (!open) setModalError("");
+        }}
+      >
+        <DialogContent className="max-w-md" preventClose={creating}>
+          <DialogHeader>
+            <DialogTitle>新增控制台成员</DialogTitle>
+            <DialogDescription>
+              创建团队成员账号并分配 RBAC 角色权限。
+            </DialogDescription>
+          </DialogHeader>
 
-      {/* Reset Password Modal */}
-      {resetTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-sm rounded-xl border border-slate-700 bg-[#111827] p-6 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <h2 className="text-sm font-semibold text-slate-100">
-                重置密码：@{resetTarget.username}
-              </h2>
-              <button
-                onClick={() => {
-                  setModalError("");
-                  setResetTarget(null);
-                }}
-                className="text-slate-400 hover:text-slate-200"
-              >
-                <X className="h-4 w-4" />
-              </button>
+          {modalError && (
+            <Alert variant="destructive">
+              <AlertCircle className="size-4" />
+              <AlertDescription>{modalError}</AlertDescription>
+            </Alert>
+          )}
+
+          <form onSubmit={handleCreate} className="space-y-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="new-user-username">用户名 *</Label>
+              <Input
+                id="new-user-username"
+                required
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder="3-64 位字母/数字/._-"
+              />
             </div>
-            {modalError && (
-              <div className="mt-4 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300">
-                {modalError}
-              </div>
-            )}
-            <form onSubmit={handleResetPassword} className="mt-4 space-y-4 text-xs">
-              <div>
-                <label className="mb-1 block text-slate-300">新密码（至少 8 位）</label>
-                <input
-                  required
-                  type="password"
-                  minLength={8}
-                  value={resetPassword}
-                  onChange={(e) => setResetPassword(e.target.value)}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-slate-100"
-                />
-              </div>
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setResetTarget(null)}
-                  className="rounded-lg border border-slate-700 px-3 py-1.5 text-slate-300"
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  className="rounded-lg bg-blue-600 px-3 py-1.5 font-medium text-white hover:bg-blue-500"
-                >
-                  确认重置
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+
+            <div className="space-y-1.5">
+              <Label htmlFor="new-user-display">显示名称</Label>
+              <Input
+                id="new-user-display"
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
+                placeholder="如：算法工程师张三"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="new-user-password">初始密码 *（至少 8 位）</Label>
+              <Input
+                id="new-user-password"
+                required
+                type="password"
+                minLength={8}
+                autoComplete="new-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="new-user-role">角色权限</Label>
+              <Select value={role} onValueChange={(v) => setRole(v as UserRole)}>
+                <SelectTrigger id="new-user-role">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="operator">operator（运维 / 部署 / 终端）</SelectItem>
+                  <SelectItem value="viewer">viewer（只读监控与日志）</SelectItem>
+                  <SelectItem value="admin">admin（超级管理员）</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setShowCreate(false)}
+                disabled={creating}
+              >
+                取消
+              </Button>
+              <Button type="submit" size="sm" disabled={creating}>
+                {creating ? "创建中…" : "创建成员"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Reset Password Dialog */}
+      <Dialog
+        open={!!resetTarget}
+        onOpenChange={(open) => {
+          if (resetting && !open) return;
+          if (!open) {
+            setResetTarget(null);
+            setModalError("");
+          }
+        }}
+      >
+        <DialogContent className="max-w-sm" preventClose={resetting}>
+          <DialogHeader>
+            <DialogTitle>重置成员密码</DialogTitle>
+            <DialogDescription>
+              为 <span className="font-mono text-foreground">@{displayResetTarget?.username}</span>{" "}
+              设置新密码后，其所有已登录会话将被立即吊销。
+            </DialogDescription>
+          </DialogHeader>
+
+          {modalError && (
+            <Alert variant="destructive">
+              <AlertCircle className="size-4" />
+              <AlertDescription>{modalError}</AlertDescription>
+            </Alert>
+          )}
+
+          <form onSubmit={handleResetPassword} className="space-y-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="reset-user-password">新密码（至少 8 位）</Label>
+              <Input
+                id="reset-user-password"
+                required
+                type="password"
+                minLength={8}
+                autoComplete="new-password"
+                value={resetPassword}
+                onChange={(e) => setResetPassword(e.target.value)}
+              />
+            </div>
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setResetTarget(null)}
+                disabled={resetting}
+              >
+                取消
+              </Button>
+              <Button type="submit" size="sm" disabled={resetting}>
+                {resetting ? "重置中…" : "确认重置"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Confirm Delete User */}
+      <ConfirmDialog
+        open={!!deleteTarget}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+        title="永久删除成员账号？"
+        description={
+          deleteTarget
+            ? `确认永久删除成员 @${deleteTarget.username}（${deleteTarget.display_name}）？其会话将立即失效且不可恢复。`
+            : ""
+        }
+        confirmLabel="确认删除"
+        busy={deleting}
+        onConfirm={handleConfirmDelete}
+      />
+
+      {/* Confirm Self Role Demotion */}
+      <ConfirmDialog
+        open={!!demoteSelfRole}
+        onOpenChange={(open) => {
+          if (!open) setDemoteSelfRole(null);
+        }}
+        title="降级当前管理员账号权限？"
+        description={
+          demoteSelfRole
+            ? `将自己的角色修改为 ${demoteSelfRole} 后，您将立即失去成员管理与系统模式切换权限。确认继续？`
+            : ""
+        }
+        confirmLabel="确认降级"
+        busy={demoting}
+        onConfirm={async () => {
+          if (!currentUser || !demoteSelfRole) return;
+          setDemoting(true);
+          try {
+            await applyRoleChange(currentUser, demoteSelfRole);
+            setDemoteSelfRole(null);
+          } finally {
+            setDemoting(false);
+          }
+        }}
+      />
     </div>
   );
 }

@@ -10,14 +10,18 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import { Activity } from "lucide-react";
 import type { MetricSample } from "@/lib/types";
+import { EmptyState } from "@/components/EmptyState";
 
 export function MetricChart({
   data,
   height = 240,
+  emptyDescription = "等待下一轮探针自动上报监控指标。",
 }: {
   data: MetricSample[];
   height?: number;
+  emptyDescription?: string;
 }) {
   const rows = data.map((m) => ({
     time: new Date(m.ts).toLocaleTimeString([], {
@@ -35,80 +39,122 @@ export function MetricChart({
 
   if (rows.length === 0) {
     return (
-      <div
-        className="flex items-center justify-center rounded-lg border border-dashed border-slate-800 text-sm text-slate-500"
-        style={{ height }}
-      >
-        暂无监控采样数据，等待下一轮探针上报…
-      </div>
+      <EmptyState
+        compact
+        icon={<Activity className="size-4" />}
+        title="暂无监控采样数据"
+        description={emptyDescription}
+        className="min-h-[210px]"
+      />
     );
   }
 
+  const latest = rows[rows.length - 1];
+
   return (
-    <div style={{ width: "100%", height }}>
-      <ResponsiveContainer width="100%" height="100%">
-        <AreaChart data={rows} margin={{ top: 8, right: 12, left: -16, bottom: 0 }}>
-          <defs>
-            <linearGradient id="gpuGrad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="5%" stopColor="#3b82f6" stopOpacity={0.35} />
-              <stop offset="95%" stopColor="#3b82f6" stopOpacity={0} />
-            </linearGradient>
-            <linearGradient id="vramGrad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="5%" stopColor="#06b6d4" stopOpacity={0.3} />
-              <stop offset="95%" stopColor="#06b6d4" stopOpacity={0} />
-            </linearGradient>
-          </defs>
-          <CartesianGrid strokeDasharray="3 3" stroke="#1f2937" />
-          <XAxis
-            dataKey="time"
-            tick={{ fill: "#64748b", fontSize: 11 }}
-            axisLine={{ stroke: "#1f2937" }}
-            tickLine={false}
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-4 text-xs">
+        <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+          <span
+            aria-hidden="true"
+            className="size-2 rounded-full"
+            style={{ backgroundColor: "hsl(var(--chart-1))" }}
           />
-          <YAxis
-            domain={[0, 100]}
-            tick={{ fill: "#64748b", fontSize: 11 }}
-            axisLine={false}
-            tickLine={false}
-            unit="%"
+          GPU 利用率
+          <span className="font-mono font-medium tabular-nums text-foreground">
+            {latest.gpu}%
+          </span>
+        </span>
+        <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+          <span
+            aria-hidden="true"
+            className="size-2 rounded-full"
+            style={{ backgroundColor: "hsl(var(--chart-2))" }}
           />
-          <Tooltip
-            contentStyle={{
-              backgroundColor: "#0f172a",
-              borderColor: "#1e293b",
-              borderRadius: "8px",
-              fontSize: "12px",
-            }}
+          显存占比
+          <span className="font-mono font-medium tabular-nums text-foreground">
+            {latest.vramPct}%
+          </span>
+        </span>
+        <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+          <span
+            aria-hidden="true"
+            className="size-2 rounded-full"
+            style={{ backgroundColor: "hsl(var(--chart-3))" }}
           />
-          <Area
-            type="monotone"
-            dataKey="gpu"
-            name="GPU 利用率"
-            stroke="#3b82f6"
-            strokeWidth={2}
-            fill="url(#gpuGrad)"
-            isAnimationActive={false}
-          />
-          <Area
-            type="monotone"
-            dataKey="vramPct"
-            name="显存占比"
-            stroke="#06b6d4"
-            strokeWidth={2}
-            fill="url(#vramGrad)"
-            isAnimationActive={false}
-          />
-          <Area
-            type="monotone"
-            dataKey="cpu"
-            name="CPU 利用率"
-            stroke="#a855f7"
-            strokeWidth={1.5}
-            fill="none"
-            isAnimationActive={false}
-          />
-        </AreaChart>
-      </ResponsiveContainer>
+          CPU 利用率
+          <span className="font-mono font-medium tabular-nums text-foreground">
+            {latest.cpu}%
+          </span>
+        </span>
+      </div>
+
+      <div style={{ width: "100%", height }}>
+        <ResponsiveContainer width="100%" height="100%">
+          <AreaChart data={rows} margin={{ top: 8, right: 8, left: -16, bottom: 0 }}>
+            <CartesianGrid
+              strokeDasharray="3 3"
+              vertical={false}
+              stroke="hsl(var(--border))"
+            />
+            <XAxis
+              dataKey="time"
+              tick={{ fill: "hsl(var(--muted-foreground))", fontSize: 11 }}
+              axisLine={{ stroke: "hsl(var(--border))" }}
+              tickLine={false}
+            />
+            <YAxis
+              domain={[0, 100]}
+              tick={{ fill: "hsl(var(--muted-foreground))", fontSize: 11 }}
+              axisLine={false}
+              tickLine={false}
+              unit="%"
+            />
+            <Tooltip
+              contentStyle={{
+                backgroundColor: "hsl(var(--popover))",
+                borderColor: "hsl(var(--border))",
+                borderRadius: "var(--radius)",
+                color: "hsl(var(--popover-foreground))",
+                fontSize: "12px",
+              }}
+              labelStyle={{
+                color: "hsl(var(--muted-foreground))",
+                marginBottom: "4px",
+              }}
+            />
+            <Area
+              type="monotone"
+              dataKey="gpu"
+              name="GPU 利用率"
+              stroke="hsl(var(--chart-1))"
+              strokeWidth={2}
+              fill="hsl(var(--chart-1))"
+              fillOpacity={0.14}
+              isAnimationActive={false}
+            />
+            <Area
+              type="monotone"
+              dataKey="vramPct"
+              name="显存占比"
+              stroke="hsl(var(--chart-2))"
+              strokeWidth={2}
+              fill="hsl(var(--chart-2))"
+              fillOpacity={0.1}
+              isAnimationActive={false}
+            />
+            <Area
+              type="monotone"
+              dataKey="cpu"
+              name="CPU 利用率"
+              stroke="hsl(var(--chart-3))"
+              strokeWidth={1.5}
+              fill="none"
+              isAnimationActive={false}
+            />
+          </AreaChart>
+        </ResponsiveContainer>
+      </div>
     </div>
   );
 }

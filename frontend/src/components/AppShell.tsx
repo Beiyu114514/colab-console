@@ -12,10 +12,15 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   Activity,
+  ChevronRight,
+  ChevronsUpDown,
   Cpu,
   FolderOpen,
+  KeyRound,
   LayoutDashboard,
+  Lock,
   LogOut,
+  Menu,
   Rocket,
   Settings,
   Terminal,
@@ -25,13 +30,27 @@ import {
 } from "lucide-react";
 import { api, formatTier, sseUrl } from "@/lib/api";
 import type { SystemStatus } from "@/lib/types";
+import { cn } from "@/lib/utils";
 import { useAuth } from "@/components/AuthProvider";
-
-const ROLE_BADGE_STYLE: Record<string, string> = {
-  admin: "bg-rose-500/15 text-rose-300 border-rose-500/30",
-  operator: "bg-blue-500/15 text-blue-300 border-blue-500/30",
-  viewer: "bg-slate-500/20 text-slate-300 border-slate-600/40",
-};
+import { StatusBadge } from "@/components/StatusBadge";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetTitle,
+  SheetTrigger,
+} from "@/components/ui/sheet";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 const GLOBAL_SSE_EVENTS = [
   "metric_sampled",
@@ -65,11 +84,46 @@ export function useConsoleEvents() {
   return useContext(ConsoleEventsContext);
 }
 
+interface NavItem {
+  href: string;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+  show: boolean;
+}
+
+interface NavGroup {
+  title: string;
+  items: NavItem[];
+}
+
+function getBreadcrumbs(pathname: string): { label: string; href?: string }[] {
+  if (pathname === "/") return [{ label: "总览监控" }];
+  if (pathname.startsWith("/runtimes")) return [{ label: "算力池" }];
+  if (pathname === "/projects") return [{ label: "项目部署" }];
+  if (pathname.startsWith("/projects/")) {
+    return [{ label: "项目部署", href: "/projects" }, { label: "项目控制室" }];
+  }
+  if (pathname.startsWith("/files")) return [{ label: "远程文件" }];
+  if (pathname.startsWith("/terminal")) return [{ label: "在线终端" }];
+  if (pathname.startsWith("/users")) return [{ label: "成员权限" }];
+  if (pathname.startsWith("/settings")) return [{ label: "告警与接入" }];
+  return [{ label: "控制台" }];
+}
+
+function getInitials(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed) return "U";
+  const parts = trimmed.split(/\s+/);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  return trimmed.slice(0, 2).toUpperCase();
+}
+
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const { user, hasRole, logout } = useAuth();
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [sseConnected, setSseConnected] = useState(false);
+  const [mobileOpen, setMobileOpen] = useState(false);
   const listenersRef = useRef<Map<string, Set<EventListenerFn>>>(new Map());
 
   const refreshSystemStatus = useCallback(async () => {
@@ -101,15 +155,32 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  const navItems = [
-    { href: "/", label: "总览监控", icon: LayoutDashboard, show: true },
-    { href: "/runtimes", label: "算力池", icon: Cpu, show: true },
-    { href: "/projects", label: "项目部署", icon: Rocket, show: true },
-    { href: "/files", label: "远程文件", icon: FolderOpen, show: true },
-    { href: "/terminal", label: "在线终端", icon: Terminal, show: hasRole("operator") },
-    { href: "/users", label: "成员权限", icon: Users, show: hasRole("admin") },
-    { href: "/settings", label: "告警与接入", icon: Settings, show: true },
-  ].filter((i) => i.show);
+  const navGroups: NavGroup[] = [
+    {
+      title: "算力与部署",
+      items: [
+        { href: "/", label: "总览监控", icon: LayoutDashboard, show: true },
+        { href: "/runtimes", label: "算力池", icon: Cpu, show: true },
+        { href: "/projects", label: "项目部署", icon: Rocket, show: true },
+      ],
+    },
+    {
+      title: "工作区工具",
+      items: [
+        { href: "/files", label: "远程文件", icon: FolderOpen, show: true },
+        { href: "/terminal", label: "在线终端", icon: Terminal, show: hasRole("operator") },
+      ],
+    },
+    {
+      title: "系统管理",
+      items: [
+        { href: "/users", label: "成员权限", icon: Users, show: hasRole("admin") },
+        { href: "/settings", label: "告警与接入", icon: Settings, show: true },
+      ],
+    },
+  ]
+    .map((group) => ({ ...group, items: group.items.filter((i) => i.show) }))
+    .filter((group) => group.items.length > 0);
 
   useEffect(() => {
     if (!user) return;
@@ -158,6 +229,148 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     };
   }, [user]);
 
+  const breadcrumbs = getBreadcrumbs(pathname);
+
+  const renderSidebarBody = (onNavigate?: () => void) => (
+    <div className="flex h-full flex-col">
+      {/* Brand */}
+      <div className="flex h-14 shrink-0 items-center gap-2.5 border-b border-sidebar-border px-4">
+        <div className="flex size-8 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground">
+          <Activity className="size-4" />
+        </div>
+        <div className="min-w-0">
+          <div className="truncate text-sm font-semibold text-foreground">
+            Colab Console
+          </div>
+          <div className="truncate text-[11px] text-muted-foreground">
+            API 算力控制面板
+          </div>
+        </div>
+      </div>
+
+      {/* Grouped Navigation */}
+      <nav aria-label="主导航" className="flex-1 space-y-5 overflow-y-auto px-3 py-4">
+        {navGroups.map((group) => (
+          <div key={group.title} className="space-y-1">
+            <div className="px-2.5 pb-1 text-[11px] font-medium text-muted-foreground">
+              {group.title}
+            </div>
+            {group.items.map((item) => {
+              const Icon = item.icon;
+              const isActive =
+                item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  onClick={onNavigate}
+                  aria-current={isActive ? "page" : undefined}
+                  className={cn(
+                    "flex items-center gap-2.5 rounded-md px-2.5 py-2 text-sm font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    isActive
+                      ? "bg-sidebar-accent text-sidebar-accent-foreground"
+                      : "text-sidebar-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground"
+                  )}
+                >
+                  <Icon className="size-4 shrink-0" />
+                  <span className="truncate">{item.label}</span>
+                </Link>
+              );
+            })}
+          </div>
+        ))}
+      </nav>
+
+      {/* Sidebar Footer */}
+      <div className="shrink-0 space-y-2 border-t border-sidebar-border p-3 safe-bottom">
+        <Link
+          href="/settings?tab=integration"
+          onClick={onNavigate}
+          className="block rounded-md border border-sidebar-border bg-background/60 p-2.5 transition-colors duration-150 hover:bg-sidebar-accent"
+        >
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="text-muted-foreground">Colab 接入</span>
+            <Badge
+              variant={!status ? "secondary" : status.mode === "live" ? "success" : "warning"}
+              className="px-1.5 py-0 font-mono text-[10px] uppercase"
+            >
+              {status?.mode || "..."}
+            </Badge>
+          </div>
+          <div className="mt-1 truncate text-xs font-medium text-foreground">
+            {status ? formatTier(status.subscription_tier) : "连接控制面中…"}
+          </div>
+        </Link>
+
+        {user && (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                aria-label="打开当前账号菜单"
+                className="flex w-full items-center gap-2.5 rounded-md border border-sidebar-border bg-background/60 px-2.5 py-2 text-left transition-colors duration-150 hover:bg-sidebar-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <div className="flex size-8 shrink-0 items-center justify-center rounded-md bg-secondary font-mono text-xs font-semibold text-secondary-foreground">
+                  {getInitials(user.display_name || user.username)}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-xs font-medium text-foreground">
+                    {user.display_name}
+                  </div>
+                  <div className="mt-0.5 flex items-center gap-1.5">
+                    <span className="truncate font-mono text-[10px] text-muted-foreground">
+                      @{user.username}
+                    </span>
+                    <StatusBadge
+                      value={user.role}
+                      showDot={false}
+                      className="px-1.5 py-0 text-[10px]"
+                    />
+                  </div>
+                </div>
+                <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground" />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent side="top" align="start" className="w-56">
+              <DropdownMenuLabel className="font-normal">
+                <div className="truncate text-xs font-medium text-foreground">
+                  {user.display_name}
+                </div>
+                <div className="truncate font-mono text-[11px] text-muted-foreground">
+                  @{user.username} · {user.role}
+                </div>
+              </DropdownMenuLabel>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem asChild>
+                <Link href="/settings?tab=security" onClick={onNavigate}>
+                  <Lock className="size-3.5" />
+                  修改密码与账号安全
+                </Link>
+              </DropdownMenuItem>
+              <DropdownMenuItem asChild>
+                <Link href="/settings?tab=integration" onClick={onNavigate}>
+                  <KeyRound className="size-3.5" />
+                  Colab API 接入设置
+                </Link>
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                onSelect={() => {
+                  onNavigate?.();
+                  void logout();
+                }}
+                className="text-red-400 focus:text-red-300"
+              >
+                <LogOut className="size-3.5" />
+                退出登录
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
+      </div>
+    </div>
+  );
+
   return (
     <ConsoleEventsContext.Provider
       value={{
@@ -168,128 +381,122 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         subscribeEvents,
       }}
     >
-      <div className="flex min-h-screen bg-[#0b0f17] text-slate-100">
-      {/* Sidebar */}
-      <aside className="sticky top-0 flex h-screen w-60 shrink-0 flex-col border-r border-slate-800/80 bg-[#0e1420]">
-        <div className="flex items-center gap-2.5 border-b border-slate-800/80 px-5 py-4">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-blue-500 to-cyan-400 text-slate-950 shadow-sm">
-            <Activity className="h-4 w-4 stroke-[2.5]" />
-          </div>
-          <div>
-            <div className="text-sm font-semibold tracking-tight text-slate-100">
-              Colab Console
-            </div>
-            <div className="text-[11px] text-slate-400">API 算力控制面板</div>
-          </div>
-        </div>
+      <div className="flex min-h-dvh bg-background text-foreground">
+        {/* Desktop Sidebar */}
+        <aside className="sticky top-0 hidden h-dvh w-64 shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground lg:flex">
+          {renderSidebarBody()}
+        </aside>
 
-        <nav className="flex-1 space-y-1 px-3 py-4">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const isActive =
-              item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
-            return (
-              <Link
-                key={item.href}
-                href={item.href}
-                className={`flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition ${
-                  isActive
-                    ? "bg-blue-500/15 text-blue-300 ring-1 ring-inset ring-blue-500/30"
-                    : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-100"
-                }`}
-              >
-                <Icon className="h-4 w-4 shrink-0" />
-                <span>{item.label}</span>
-              </Link>
-            );
-          })}
-        </nav>
-
-        <div className="space-y-2.5 border-t border-slate-800/80 p-3 text-xs">
-          {/* Colab API status */}
-          <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-3">
-            <div className="flex items-center justify-between">
-              <span className="text-slate-400">Colab 模式</span>
-              <span
-                className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${
-                  status?.mode === "live"
-                    ? "bg-emerald-500/20 text-emerald-300"
-                    : "bg-amber-500/20 text-amber-300"
-                }`}
-              >
-                {status?.mode || "..."}
-              </span>
-            </div>
-            <div className="mt-1.5 truncate text-[11px] text-slate-300">
-              {status ? formatTier(status.subscription_tier) : "连接控制面中…"}
-            </div>
-          </div>
-
-          {/* Signed-in Console User */}
-          {user && (
-            <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/80 px-3 py-2.5">
-              <div className="min-w-0">
-                <div className="truncate font-medium text-slate-100">
-                  {user.display_name}
-                </div>
-                <div className="mt-1 flex items-center gap-1.5">
-                  <span
-                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${
-                      ROLE_BADGE_STYLE[user.role] || ROLE_BADGE_STYLE.viewer
-                    }`}
+        {/* Main Viewport */}
+        <div className="flex min-w-0 flex-1 flex-col">
+          <header className="sticky top-0 z-20 flex h-14 shrink-0 items-center justify-between gap-3 border-b bg-background/95 px-4 safe-top sm:px-6">
+            <div className="flex min-w-0 items-center gap-2">
+              <Sheet open={mobileOpen} onOpenChange={setMobileOpen}>
+                <SheetTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    className="lg:hidden"
+                    aria-label="打开导航菜单"
                   >
-                    {user.role}
-                  </span>
-                  <span className="truncate font-mono text-[10px] text-slate-500">
-                    @{user.username}
-                  </span>
-                </div>
-              </div>
-              <button
-                onClick={() => logout()}
-                title="退出登录"
-                className="rounded-lg border border-slate-700 p-1.5 text-slate-400 hover:bg-slate-800 hover:text-rose-300"
-              >
-                <LogOut className="h-3.5 w-3.5" />
-              </button>
+                    <Menu className="size-4" />
+                  </Button>
+                </SheetTrigger>
+                <SheetContent side="left" className="p-0">
+                  <SheetTitle className="sr-only">Colab Console 导航菜单</SheetTitle>
+                  <SheetDescription className="sr-only">
+                    选择要访问的控制面板模块
+                  </SheetDescription>
+                  {renderSidebarBody(() => setMobileOpen(false))}
+                </SheetContent>
+              </Sheet>
+
+              <nav aria-label="页面位置" className="flex min-w-0 items-center gap-1.5 text-xs">
+                <span className="hidden text-muted-foreground sm:inline">Colab Console</span>
+                {breadcrumbs.map((crumb, idx) => (
+                  <React.Fragment key={crumb.label}>
+                    <ChevronRight className="hidden size-3.5 shrink-0 text-muted-foreground sm:inline" />
+                    {idx > 0 && (
+                      <ChevronRight className="size-3.5 shrink-0 text-muted-foreground sm:hidden" />
+                    )}
+                    {crumb.href ? (
+                      <Link
+                        href={crumb.href}
+                        className="truncate text-muted-foreground transition-colors duration-150 hover:text-foreground"
+                      >
+                        {crumb.label}
+                      </Link>
+                    ) : (
+                      <span className="truncate font-medium text-foreground">
+                        {crumb.label}
+                      </span>
+                    )}
+                  </React.Fragment>
+                ))}
+              </nav>
             </div>
-          )}
+
+            <div className="flex shrink-0 items-center gap-2">
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Link
+                    href="/settings?tab=integration"
+                    className="hidden items-center gap-1.5 rounded-md border bg-card px-2.5 py-1 text-xs text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground md:inline-flex"
+                  >
+                    <span className="font-mono text-[11px]">
+                      {!status ? "连接中…" : status.mode === "live" ? "Live API" : "Sandbox"}
+                    </span>
+                  </Link>
+                </TooltipTrigger>
+                <TooltipContent>
+                  <p>
+                    {!status
+                      ? "正在获取 Google Colab API 接入状态"
+                      : status.mode === "live"
+                      ? "已接入真实 Google Colab API (colaboratory.googleapis.com)"
+                      : "当前运行在本地 Sandbox 模拟模式，管理员可在「告警与接入」切换至 Live"}
+                  </p>
+                </TooltipContent>
+              </Tooltip>
+
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className={cn(
+                      "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs",
+                      sseConnected
+                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                        : "border-border bg-muted text-muted-foreground"
+                    )}
+                  >
+                    {sseConnected ? (
+                      <Wifi className="size-3.5" />
+                    ) : (
+                      <WifiOff className="size-3.5" />
+                    )}
+                    <span className="hidden sm:inline">
+                      {sseConnected ? "实时流在线" : "重连中"}
+                    </span>
+                  </div>
+                </TooltipTrigger>
+                <TooltipContent>
+                  <p>
+                    {sseConnected
+                      ? "全局 SSE 实时事件流已连接，遥测与部署状态自动同步"
+                      : "正在尝试重新连接后端实时事件流"}
+                  </p>
+                </TooltipContent>
+              </Tooltip>
+            </div>
+          </header>
+
+          <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6 lg:px-8">
+            {children}
+          </main>
         </div>
-      </aside>
-
-      {/* Main Content */}
-      <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-20 flex h-14 items-center justify-between border-b border-slate-800/80 bg-[#0b0f17]/90 px-6 backdrop-blur">
-          <div className="flex items-center gap-2 text-xs text-slate-400">
-            <span className="font-mono text-slate-500">colaboratory.googleapis.com</span>
-            <span>·</span>
-            <span>
-              {status?.mode === "live"
-                ? "已接入真实 Google Colab API"
-                : "Sandbox 模拟模式（管理员可在「告警与接入」切换至 Live）"}
-            </span>
-          </div>
-          <div className="flex items-center gap-3 text-xs">
-            <div
-              className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 ${
-                sseConnected
-                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                  : "border-slate-700 bg-slate-800/60 text-slate-400"
-              }`}
-            >
-              {sseConnected ? (
-                <Wifi className="h-3.5 w-3.5" />
-              ) : (
-                <WifiOff className="h-3.5 w-3.5" />
-              )}
-              <span>{sseConnected ? "实时事件流在线" : "重连中"}</span>
-            </div>
-          </div>
-        </header>
-
-        <main className="mx-auto w-full max-w-7xl flex-1 p-6">{children}</main>
       </div>
-    </div>
     </ConsoleEventsContext.Provider>
   );
 }

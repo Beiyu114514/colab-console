@@ -1,14 +1,85 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
-import { Bell, CheckCircle2, KeyRound, Lock, Plus, Shield, Trash2 } from "lucide-react";
+import React, { Suspense, useCallback, useEffect, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import {
+  AlertCircle,
+  Bell,
+  CheckCircle2,
+  KeyRound,
+  Lock,
+  Plus,
+  Shield,
+  Trash2,
+} from "lucide-react";
+import { toast } from "sonner";
 import { api, formatTier } from "@/lib/api";
 import type { AlertEvent, AlertRule, SystemStatus } from "@/lib/types";
+import { cn } from "@/lib/utils";
 import { useConsoleEvents } from "@/components/AppShell";
 import { useAuth } from "@/components/AuthProvider";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { EmptyState } from "@/components/EmptyState";
+import { PageHeader } from "@/components/PageHeader";
 import { StatusBadge } from "@/components/StatusBadge";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Switch } from "@/components/ui/switch";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
-export default function SettingsPage() {
+type SettingsTab = "integration" | "alerts" | "security";
+
+const RULE_TYPE_LABELS: Record<AlertRule["rule_type"], string> = {
+  GPU_MEM_HIGH: "GPU 显存超阈值 (%)",
+  RUNTIME_LOST: "运行时失联 / 404 回收",
+  JOB_FAILED: "部署任务异常退出",
+  HEALTH_FAILED: "服务健康检查失败",
+};
+
+function parseTab(raw: string | null): SettingsTab {
+  if (raw === "alerts" || raw === "security" || raw === "integration") return raw;
+  return "integration";
+}
+
+function SettingsContent() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const activeTab = parseTab(searchParams.get("tab"));
+
   const { user, hasRole } = useAuth();
   const { setSystemStatus } = useConsoleEvents();
   const isAdmin = hasRole("admin");
@@ -16,19 +87,32 @@ export default function SettingsPage() {
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [rules, setRules] = useState<AlertRule[]>([]);
   const [events, setEvents] = useState<AlertEvent[]>([]);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
+
+  // Mode switch confirmation
+  const [pendingMode, setPendingMode] = useState<"mock" | "live" | null>(null);
+  const [switchingMode, setSwitchingMode] = useState(false);
 
   // Password change form
   const [curPwd, setCurPwd] = useState("");
   const [newPwd, setNewPwd] = useState("");
   const [confirmPwd, setConfirmPwd] = useState("");
+  const [pwdError, setPwdError] = useState("");
+  const [savingPwd, setSavingPwd] = useState(false);
 
-  // New alert rule form
+  // Alert rule creation dialog
+  const [showAddRule, setShowAddRule] = useState(false);
   const [ruleName, setRuleName] = useState("");
   const [ruleType, setRuleType] = useState<AlertRule["rule_type"]>("GPU_MEM_HIGH");
   const [threshold, setThreshold] = useState("90");
   const [webhookUrl, setWebhookUrl] = useState("");
+  const [ruleModalError, setRuleModalError] = useState("");
+  const [savingRule, setSavingRule] = useState(false);
+
+  // Delete alert rule confirmation
+  const [deleteRuleTarget, setDeleteRuleTarget] = useState<AlertRule | null>(null);
+  const [deletingRule, setDeletingRule] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -40,8 +124,11 @@ export default function SettingsPage() {
       setStatus(st);
       setRules(rls);
       setEvents(evs);
+      setError("");
     } catch (e) {
       setError(e instanceof Error ? e.message : "加载设置失败");
+    } finally {
+      setLoading(false);
     }
   }, []);
 
@@ -49,16 +136,26 @@ export default function SettingsPage() {
     load();
   }, [load]);
 
-  const handleModeSwitch = async (mode: "mock" | "live") => {
+  const handleTabChange = (next: string) => {
+    router.replace(`/settings?tab=${next}`, { scroll: false });
+  };
+
+  const handleConfirmModeSwitch = async () => {
+    if (!pendingMode) return;
+    setSwitchingMode(true);
     setError("");
-    setNotice("");
     try {
-      const st = await api.switchMode(mode);
+      const st = await api.switchMode(pendingMode);
       setStatus(st);
       setSystemStatus(st);
-      setNotice(`已切换至 ${mode.toUpperCase()} 模式`);
+      toast.success(`已切换至 ${pendingMode.toUpperCase()} 模式`);
+      setPendingMode(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "切换失败");
+      const msg = e instanceof Error ? e.message : "切换失败";
+      setError(msg);
+      toast.error(msg);
+    } finally {
+      setSwitchingMode(false);
     }
   };
 
@@ -68,372 +165,642 @@ export default function SettingsPage() {
       const { authorize_url } = await api.getGoogleLoginUrl();
       window.location.href = authorize_url;
     } catch (e) {
-      setError(e instanceof Error ? e.message : "发起 OAuth 登录失败");
+      const msg = e instanceof Error ? e.message : "发起 OAuth 登录失败";
+      setError(msg);
+      toast.error(msg);
     }
   };
 
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError("");
-    setNotice("");
+    setPwdError("");
     if (newPwd.length < 8) {
-      setError("新密码至少需要 8 位字符");
+      setPwdError("新密码至少需要 8 位字符");
       return;
     }
     if (newPwd !== confirmPwd) {
-      setError("两次输入的新密码不一致");
+      setPwdError("两次输入的新密码不一致");
       return;
     }
+    setSavingPwd(true);
     try {
       await api.changePassword({ current_password: curPwd, new_password: newPwd });
       setCurPwd("");
       setNewPwd("");
       setConfirmPwd("");
-      setNotice("密码修改成功，其他设备的旧会话已自动失效");
+      toast.success("密码修改成功，其他设备的旧会话已自动失效");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "修改密码失败");
+      setPwdError(err instanceof Error ? err.message : "修改密码失败");
+    } finally {
+      setSavingPwd(false);
     }
   };
 
   const handleCreateRule = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!ruleName.trim()) return;
-    setError("");
+    setRuleModalError("");
+    setSavingRule(true);
     try {
       await api.createAlertRule({
-        name: ruleName,
+        name: ruleName.trim(),
         rule_type: ruleType,
         threshold: Number(threshold) || 90,
-        webhook_url: webhookUrl,
+        webhook_url: webhookUrl.trim(),
         enabled: true,
       });
+      toast.success(`告警规则「${ruleName.trim()}」已添加`);
       setRuleName("");
       setWebhookUrl("");
+      setShowAddRule(false);
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "新增告警规则失败");
+      setRuleModalError(err instanceof Error ? err.message : "新增告警规则失败");
+    } finally {
+      setSavingRule(false);
+    }
+  };
+
+  const handleConfirmDeleteRule = async () => {
+    if (!deleteRuleTarget) return;
+    setDeletingRule(true);
+    try {
+      await api.deleteAlertRule(deleteRuleTarget.id);
+      toast.success(`已删除告警规则「${deleteRuleTarget.name}」`);
+      setDeleteRuleTarget(null);
+      await load();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "删除告警规则失败";
+      setError(msg);
+      toast.error(msg);
+    } finally {
+      setDeletingRule(false);
     }
   };
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight text-slate-100">
-          账号安全、告警与 Google Colab API 接入
-        </h1>
-        <p className="mt-1 text-sm text-slate-400">
-          修改个人登录密码，管理 OAuth 2.0 认证模式与运行时失联/显存告警 Webhook
-        </p>
-      </div>
+      <PageHeader
+        title="告警与接入设置"
+        description="统一管理 Google Colab API 接入模式、OAuth 2.0 绑定、告警 Webhook 规则与个人账号安全"
+      />
 
-      {notice && (
-        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-300">
-          {notice}
-        </div>
-      )}
       {error && (
-        <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-300">
-          {error}
-        </div>
+        <Alert variant="destructive">
+          <AlertCircle className="size-4" />
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
       )}
 
-      {/* Personal Password Security */}
-      <div className="rounded-xl border border-slate-800 bg-[#111827] p-5">
-        <div className="mb-3 flex items-center justify-between">
-          <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
-            <Lock className="h-4 w-4 text-cyan-400" />
-            <span>修改我的控制台登录密码（@{user?.username}）</span>
-          </div>
-          <span className="font-mono text-xs text-slate-400">角色：{user?.role}</span>
-        </div>
-        <form
-          onSubmit={handleChangePassword}
-          className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-4"
-        >
-          <input
-            required
-            type="password"
-            value={curPwd}
-            onChange={(e) => setCurPwd(e.target.value)}
-            placeholder="当前密码"
-            className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-slate-100"
-          />
-          <input
-            required
-            type="password"
-            minLength={8}
-            value={newPwd}
-            onChange={(e) => setNewPwd(e.target.value)}
-            placeholder="新密码（至少 8 位）"
-            className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-slate-100"
-          />
-          <input
-            required
-            type="password"
-            minLength={8}
-            value={confirmPwd}
-            onChange={(e) => setConfirmPwd(e.target.value)}
-            placeholder="确认新密码"
-            className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-slate-100"
-          />
-          <button
-            type="submit"
-            className="rounded-lg bg-blue-600 px-4 py-2 font-medium text-white hover:bg-blue-500"
-          >
-            更新密码并刷新会话
-          </button>
-        </form>
-      </div>
+      <Tabs value={activeTab} onValueChange={handleTabChange}>
+        <TabsList>
+          <TabsTrigger value="integration">
+            <KeyRound className="size-3.5" />
+            Colab API 接入
+          </TabsTrigger>
+          <TabsTrigger value="alerts" className="tabular-nums">
+            <Bell className="size-3.5" />
+            告警规则与历史 ({rules.length})
+          </TabsTrigger>
+          <TabsTrigger value="security">
+            <Lock className="size-3.5" />
+            账号安全
+          </TabsTrigger>
+        </TabsList>
 
-      {/* OAuth & Provider Mode Card */}
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-        <div className="rounded-xl border border-slate-800 bg-[#111827] p-5">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
-              <KeyRound className="h-4 w-4 text-blue-400" />
-              <span>Colab API 连接模式与 OAuth 2.0</span>
+        {/* Tab 1: Integration & OAuth */}
+        <TabsContent value="integration" className="space-y-6">
+          {loading ? (
+            <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+              <Skeleton className="h-56 w-full" />
+              <Skeleton className="h-56 w-full" />
             </div>
-            {!isAdmin && (
-              <span className="text-[11px] text-slate-500">仅 Admin 可修改</span>
-            )}
-          </div>
-          <div className="mt-4 space-y-3 text-xs">
-            <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900/60 p-3">
-              <div>
-                <div className="text-slate-400">当前接入模式</div>
-                <div className="mt-0.5 font-mono text-sm font-semibold text-slate-100">
-                  {status?.mode === "live"
-                    ? "LIVE (colaboratory.googleapis.com)"
-                    : "MOCK (本地沙箱模式)"}
-                </div>
-              </div>
-              {isAdmin && (
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => handleModeSwitch("mock")}
-                    className={`rounded-lg px-3 py-1.5 font-medium ${
-                      status?.mode === "mock"
-                        ? "bg-amber-500/20 text-amber-200 ring-1 ring-amber-500/40"
-                        : "border border-slate-700 text-slate-300 hover:bg-slate-800"
-                    }`}
-                  >
-                    Sandbox
-                  </button>
-                  <button
-                    onClick={() => handleModeSwitch("live")}
-                    className={`rounded-lg px-3 py-1.5 font-medium ${
-                      status?.mode === "live"
-                        ? "bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-500/40"
-                        : "border border-slate-700 text-slate-300 hover:bg-slate-800"
-                    }`}
-                  >
-                    Live API
-                  </button>
-                </div>
-              )}
-            </div>
-
-            <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900/60 p-3">
-              <div>
-                <div className="text-slate-400">当前绑定的 Colab 账号</div>
-                <div className="mt-0.5 font-medium text-slate-100">
-                  {status?.account_email || "未绑定"}{" "}
-                  {status && (
-                    <span className="ml-1 text-slate-400">
-                      ({formatTier(status.subscription_tier)})
-                    </span>
-                  )}
-                </div>
-              </div>
-              {isAdmin && (
-                <button
-                  onClick={handleGoogleLogin}
-                  className="rounded-lg bg-blue-600 px-3 py-1.5 font-medium text-white hover:bg-blue-500"
-                >
-                  Google OAuth 登录
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-slate-800 bg-[#111827] p-5 text-xs">
-          <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
-            <Shield className="h-4 w-4 text-emerald-400" />
-            <span>公网部署与真实 Colab API 接入要点</span>
-          </div>
-          <ol className="mt-3 space-y-2 text-slate-300">
-            <li className="flex items-start gap-2">
-              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-blue-400" />
-              <span>
-                公网必须通过 Nginx / Caddy 配置 HTTPS，并在 <span className="font-mono">.env</span> 中开启{" "}
-                <span className="font-mono text-cyan-300">COOKIE_SECURE=true</span>
-              </span>
-            </li>
-            <li className="flex items-start gap-2">
-              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-blue-400" />
-              <span>
-                将前端公网域名写入 <span className="font-mono">FRONTEND_URL</span> 与{" "}
-                <span className="font-mono">CORS_ALLOW_ORIGINS</span>
-              </span>
-            </li>
-            <li className="flex items-start gap-2">
-              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-blue-400" />
-              <span>
-                在 GCP 启用 <span className="font-mono">colaboratory.googleapis.com</span> 并配置 OAuth 回调地址至公网 HTTPS 域名
-              </span>
-            </li>
-            <li className="flex items-start gap-2">
-              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-blue-400" />
-              <span>
-                连续 5 次输错密码自动触发 60s 登录锁定，防止公网暴力破解
-              </span>
-            </li>
-          </ol>
-        </div>
-      </div>
-
-      {/* Alert Rules */}
-      <div className="rounded-xl border border-slate-800 bg-[#111827] p-5">
-        <div className="mb-4 flex items-center justify-between">
-          <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
-            <Bell className="h-4 w-4 text-amber-400" />
-            <span>告警规则配置（支持飞书 / 钉钉 / 通用 JSON Webhook）</span>
-          </div>
-          {!isAdmin && <span className="text-xs text-slate-500">仅 Admin 可编辑</span>}
-        </div>
-
-        {isAdmin && (
-          <form
-            onSubmit={handleCreateRule}
-            className="mb-4 grid grid-cols-1 gap-2 rounded-lg border border-slate-800 bg-slate-900/50 p-3 text-xs sm:grid-cols-5"
-          >
-            <input
-              required
-              value={ruleName}
-              onChange={(e) => setRuleName(e.target.value)}
-              placeholder="规则名称"
-              className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-            />
-            <select
-              value={ruleType}
-              onChange={(e) => setRuleType(e.target.value as AlertRule["rule_type"])}
-              className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-            >
-              <option value="GPU_MEM_HIGH">GPU 显存超阈值 (%)</option>
-              <option value="RUNTIME_LOST">运行时失联 / 404 回收</option>
-              <option value="JOB_FAILED">部署任务异常退出</option>
-              <option value="HEALTH_FAILED">服务健康检查失败</option>
-            </select>
-            <input
-              type="number"
-              value={threshold}
-              onChange={(e) => setThreshold(e.target.value)}
-              placeholder="阈值"
-              className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
-            />
-            <input
-              value={webhookUrl}
-              onChange={(e) => setWebhookUrl(e.target.value)}
-              placeholder="Webhook URL（可选）"
-              className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
-            />
-            <button
-              type="submit"
-              className="inline-flex items-center justify-center gap-1 rounded bg-blue-600 px-3 py-1.5 font-medium text-white hover:bg-blue-500"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              添加规则
-            </button>
-          </form>
-        )}
-
-        <div className="space-y-2 text-xs">
-          {rules.map((r) => (
-            <div
-              key={r.id}
-              className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-900/40 px-4 py-3"
-            >
-              <div>
-                <div className="font-medium text-slate-100">{r.name}</div>
-                <div className="mt-0.5 font-mono text-[11px] text-slate-400">
-                  {r.rule_type} · 阈值 {r.threshold}
-                  {r.webhook_url ? ` · Webhook: ${r.webhook_url}` : " · 仅面板内记录"}
-                </div>
-              </div>
-              <div className="flex items-center gap-3">
-                {isAdmin ? (
-                  <>
-                    <label className="flex items-center gap-1.5 text-slate-300">
-                      <input
-                        type="checkbox"
-                        checked={r.enabled}
-                        onChange={async (e) => {
-                          try {
-                            setError("");
-                            await api.updateAlertRule(r.id, { enabled: e.target.checked });
-                            await load();
-                          } catch (err) {
-                            setError(err instanceof Error ? err.message : "更新告警规则失败");
-                          }
-                        }}
-                        className="accent-blue-500"
-                      />
-                      启用
-                    </label>
-                    <button
-                      onClick={async () => {
-                        try {
-                          setError("");
-                          await api.deleteAlertRule(r.id);
-                          await load();
-                        } catch (err) {
-                          setError(err instanceof Error ? err.message : "删除告警规则失败");
-                        }
-                      }}
-                      className="rounded border border-rose-500/30 p-1 text-rose-400 hover:bg-rose-500/10"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </>
-                ) : (
-                  <span className={r.enabled ? "text-emerald-400" : "text-slate-500"}>
-                    {r.enabled ? "已启用" : "已停用"}
-                  </span>
-                )}
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      {/* Alert Event History */}
-      <div className="rounded-xl border border-slate-800 bg-[#111827] p-5 text-xs">
-        <h2 className="mb-3 text-sm font-semibold text-slate-100">历史告警事件</h2>
-        {events.length === 0 ? (
-          <div className="py-6 text-center text-slate-500">暂无告警触发记录</div>
-        ) : (
-          <div className="space-y-2">
-            {events.map((ev) => (
-              <div
-                key={ev.id}
-                className="flex items-start justify-between gap-3 rounded-lg border border-slate-800 bg-slate-900/50 p-3"
-              >
-                <div>
-                  <div className="flex items-center gap-2">
-                    <StatusBadge value={ev.severity} pulse={false} />
-                    <span className="font-medium text-slate-200">{ev.title}</span>
+          ) : (
+            <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+              <Card>
+                <CardHeader className="flex flex-row items-start justify-between space-y-0">
+                  <div className="space-y-1">
+                    <CardTitle>Colab API 连接模式与 OAuth 2.0</CardTitle>
+                    <CardDescription>
+                      在本地 Sandbox 模拟与真实 Google Colab API 之间切换
+                    </CardDescription>
                   </div>
-                  <div className="mt-1 text-slate-400">{ev.detail}</div>
-                </div>
-                <span className="shrink-0 font-mono text-[11px] text-slate-500">
-                  {new Date(ev.created_at).toLocaleString()}
-                </span>
+                  {!isAdmin && <Badge variant="secondary">仅 Admin 可修改</Badge>}
+                </CardHeader>
+                <CardContent className="space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-background/60 p-3.5">
+                    <div className="space-y-1">
+                      <div className="text-muted-foreground">当前接入模式</div>
+                      <div className="flex items-center gap-2 font-mono text-sm font-semibold text-foreground">
+                        <Badge
+                          variant={
+                            !status ? "secondary" : status.mode === "live" ? "success" : "warning"
+                          }
+                          className="font-mono uppercase"
+                        >
+                          {status?.mode ?? "未知"}
+                        </Badge>
+                        <span>
+                          {!status
+                            ? "未能获取接入状态"
+                            : status.mode === "live"
+                            ? "colaboratory.googleapis.com"
+                            : "本地沙箱模式"}
+                        </span>
+                      </div>
+                    </div>
+                    {isAdmin && (
+                      <div className="inline-flex items-center rounded-md border bg-muted/50 p-0.5">
+                        <Button
+                          variant={status?.mode === "mock" ? "secondary" : "ghost"}
+                          size="sm"
+                          className={cn("h-7 px-3", status?.mode === "mock" && "disabled:opacity-100")}
+                          disabled={!status || status.mode === "mock"}
+                          aria-pressed={status?.mode === "mock"}
+                          onClick={() => setPendingMode("mock")}
+                        >
+                          Sandbox
+                        </Button>
+                        <Button
+                          variant={status?.mode === "live" ? "secondary" : "ghost"}
+                          size="sm"
+                          className={cn("h-7 px-3", status?.mode === "live" && "disabled:opacity-100")}
+                          disabled={!status || status.mode === "live"}
+                          aria-pressed={status?.mode === "live"}
+                          onClick={() => setPendingMode("live")}
+                        >
+                          Live API
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-background/60 p-3.5">
+                    <div className="space-y-1">
+                      <div className="text-muted-foreground">已绑定的 Colab 账号</div>
+                      <div className="flex flex-wrap items-center gap-2 font-medium text-foreground">
+                        <span>{status?.account_email || "未绑定"}</span>
+                        {status && (
+                          <Badge variant="outline">
+                            {formatTier(status.subscription_tier)}
+                          </Badge>
+                        )}
+                      </div>
+                    </div>
+                    {isAdmin && (
+                      <Button size="sm" onClick={handleGoogleLogin}>
+                        Google OAuth 登录
+                      </Button>
+                    )}
+                  </div>
+                </CardContent>
+              </Card>
+
+              <Card>
+                <CardHeader>
+                  <div className="flex items-center gap-2">
+                    <Shield className="size-4 text-emerald-400" />
+                    <CardTitle>公网部署与真实 API 接入要点</CardTitle>
+                  </div>
+                  <CardDescription>生产环境安全运行检查清单</CardDescription>
+                </CardHeader>
+                <CardContent>
+                  <ol className="space-y-2.5 text-xs text-muted-foreground">
+                    <li className="flex items-start gap-2.5">
+                      <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-emerald-400" />
+                      <span className="text-pretty">
+                        公网必须通过 Nginx / Caddy 配置 HTTPS，并在{" "}
+                        <span className="font-mono text-foreground">.env</span> 中开启{" "}
+                        <span className="font-mono text-foreground">COOKIE_SECURE=true</span>
+                      </span>
+                    </li>
+                    <li className="flex items-start gap-2.5">
+                      <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-emerald-400" />
+                      <span className="text-pretty">
+                        将前端公网域名写入{" "}
+                        <span className="font-mono text-foreground">FRONTEND_URL</span> 与{" "}
+                        <span className="font-mono text-foreground">CORS_ALLOW_ORIGINS</span>
+                      </span>
+                    </li>
+                    <li className="flex items-start gap-2.5">
+                      <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-emerald-400" />
+                      <span className="text-pretty">
+                        在 GCP 启用{" "}
+                        <span className="font-mono text-foreground">
+                          colaboratory.googleapis.com
+                        </span>{" "}
+                        并将 OAuth 回调地址配置至公网 HTTPS 域名
+                      </span>
+                    </li>
+                    <li className="flex items-start gap-2.5">
+                      <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-emerald-400" />
+                      <span className="text-pretty">
+                        连续 5 次输错密码将自动触发 60s 登录锁定，防止公网暴力破解
+                      </span>
+                    </li>
+                  </ol>
+                </CardContent>
+              </Card>
+            </div>
+          )}
+        </TabsContent>
+
+        {/* Tab 2: Alert Rules & Event History */}
+        <TabsContent value="alerts" className="space-y-6">
+          <Card>
+            <CardHeader className="flex flex-col gap-3 border-b sm:flex-row sm:items-center sm:justify-between">
+              <div className="space-y-1">
+                <CardTitle>告警规则配置</CardTitle>
+                <CardDescription>
+                  支持飞书、钉钉或任意通用 JSON Webhook 推送运行时与任务异常通知
+                </CardDescription>
               </div>
-            ))}
-          </div>
-        )}
-      </div>
+              {isAdmin ? (
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    setRuleModalError("");
+                    setShowAddRule(true);
+                  }}
+                >
+                  <Plus className="size-3.5" />
+                  添加规则
+                </Button>
+              ) : (
+                <Badge variant="secondary">仅 Admin 可编辑</Badge>
+              )}
+            </CardHeader>
+            <CardContent className="pt-4">
+              {loading ? (
+                <div className="space-y-2.5">
+                  <Skeleton className="h-14 w-full" />
+                  <Skeleton className="h-14 w-full" />
+                </div>
+              ) : rules.length === 0 ? (
+                <EmptyState
+                  compact
+                  icon={<Bell className="size-4" />}
+                  title="尚未配置告警规则"
+                  description="添加显存超限、运行时失联或任务失败告警规则，可选配 Webhook 通知。"
+                />
+              ) : (
+                <div className="space-y-2.5">
+                  {rules.map((r) => (
+                    <div
+                      key={r.id}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-background/60 px-4 py-3 text-xs"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-medium text-foreground">{r.name}</span>
+                          <Badge variant="outline" className="font-mono text-[10px]">
+                            {r.rule_type}
+                          </Badge>
+                        </div>
+                        <div className="truncate font-mono text-[11px] tabular-nums text-muted-foreground">
+                          阈值 {r.threshold}
+                          {r.webhook_url ? ` · Webhook: ${r.webhook_url}` : " · 仅面板内记录"}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-3">
+                        {isAdmin ? (
+                          <>
+                            <div className="flex items-center gap-2">
+                              <Switch
+                                checked={r.enabled}
+                                aria-label={`${r.enabled ? "停用" : "启用"}规则 ${r.name}`}
+                                onCheckedChange={async (checked) => {
+                                  try {
+                                    setError("");
+                                    await api.updateAlertRule(r.id, { enabled: checked });
+                                    toast.success(
+                                      checked
+                                        ? `已启用规则「${r.name}」`
+                                        : `已停用规则「${r.name}」`
+                                    );
+                                    await load();
+                                  } catch (err) {
+                                    const msg =
+                                      err instanceof Error
+                                        ? err.message
+                                        : "更新告警规则失败";
+                                    setError(msg);
+                                    toast.error(msg);
+                                  }
+                                }}
+                              />
+                              <span className="text-xs text-muted-foreground">
+                                {r.enabled ? "启用" : "停用"}
+                              </span>
+                            </div>
+                            <Button
+                              variant="outline"
+                              size="icon-sm"
+                              className="size-7 text-red-400 hover:border-destructive/40 hover:bg-destructive/10 hover:text-red-300"
+                              aria-label={`删除告警规则 ${r.name}`}
+                              onClick={() => setDeleteRuleTarget(r)}
+                            >
+                              <Trash2 className="size-3.5" />
+                            </Button>
+                          </>
+                        ) : (
+                          <Badge variant={r.enabled ? "success" : "secondary"}>
+                            {r.enabled ? "已启用" : "已停用"}
+                          </Badge>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="border-b">
+              <CardTitle>历史告警事件</CardTitle>
+              <CardDescription>最近 30 条告警触发与 Webhook 投递记录</CardDescription>
+            </CardHeader>
+            <CardContent className="p-0">
+              {loading ? (
+                <div className="space-y-3 p-5">
+                  <Skeleton className="h-10 w-full" />
+                  <Skeleton className="h-10 w-full" />
+                </div>
+              ) : events.length === 0 ? (
+                <div className="p-5">
+                  <EmptyState
+                    compact
+                    icon={<Bell className="size-4" />}
+                    title="暂无告警触发记录"
+                    description="当运行时失联、显存超限或任务异常退出时，事件会记录在此处。"
+                  />
+                </div>
+              ) : (
+                <Table>
+                  <TableHeader>
+                    <TableRow className="hover:bg-transparent">
+                      <TableHead className="pl-5">级别</TableHead>
+                      <TableHead>标题与详情</TableHead>
+                      <TableHead>类型</TableHead>
+                      <TableHead className="pr-5 text-right">触发时间</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {events.map((ev) => (
+                      <TableRow key={ev.id}>
+                        <TableCell className="pl-5">
+                          <StatusBadge value={ev.severity} showDot={false} />
+                        </TableCell>
+                        <TableCell>
+                          <div className="font-medium text-foreground">{ev.title}</div>
+                          {ev.detail && (
+                            <div className="mt-0.5 text-[11px] text-muted-foreground text-pretty">
+                              {ev.detail}
+                            </div>
+                          )}
+                        </TableCell>
+                        <TableCell className="font-mono text-muted-foreground">
+                          {ev.rule_type}
+                        </TableCell>
+                        <TableCell className="pr-5 text-right font-mono tabular-nums text-muted-foreground">
+                          {new Date(ev.created_at).toLocaleString()}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              )}
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        {/* Tab 3: Personal Account Security */}
+        <TabsContent value="security">
+          <Card className="max-w-2xl">
+            <CardHeader className="flex flex-row items-start justify-between space-y-0">
+              <div className="space-y-1">
+                <CardTitle>修改我的控制台登录密码</CardTitle>
+                <CardDescription>
+                  当前账号 <span className="font-mono text-foreground">@{user?.username}</span>
+                  ，修改密码后其他设备的旧登录会话将自动失效
+                </CardDescription>
+              </div>
+              {user && <StatusBadge value={user.role} showDot={false} />}
+            </CardHeader>
+            <CardContent className="space-y-4">
+              {pwdError && (
+                <Alert variant="destructive">
+                  <AlertCircle className="size-4" />
+                  <AlertDescription>{pwdError}</AlertDescription>
+                </Alert>
+              )}
+
+              <form onSubmit={handleChangePassword} className="space-y-4">
+                <div className="space-y-1.5">
+                  <Label htmlFor="sec-cur-pwd">当前密码 *</Label>
+                  <Input
+                    id="sec-cur-pwd"
+                    required
+                    type="password"
+                    autoComplete="current-password"
+                    value={curPwd}
+                    onChange={(e) => setCurPwd(e.target.value)}
+                    placeholder="输入当前使用的密码"
+                  />
+                </div>
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="sec-new-pwd">新密码 *（至少 8 位）</Label>
+                    <Input
+                      id="sec-new-pwd"
+                      required
+                      type="password"
+                      minLength={8}
+                      autoComplete="new-password"
+                      value={newPwd}
+                      onChange={(e) => setNewPwd(e.target.value)}
+                      placeholder="至少 8 位字符"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="sec-confirm-pwd">确认新密码 *</Label>
+                    <Input
+                      id="sec-confirm-pwd"
+                      required
+                      type="password"
+                      minLength={8}
+                      autoComplete="new-password"
+                      value={confirmPwd}
+                      onChange={(e) => setConfirmPwd(e.target.value)}
+                      placeholder="再次输入新密码"
+                    />
+                  </div>
+                </div>
+                <div className="flex justify-end pt-1">
+                  <Button type="submit" size="sm" disabled={savingPwd}>
+                    {savingPwd ? "更新中…" : "更新密码并刷新会话"}
+                  </Button>
+                </div>
+              </form>
+            </CardContent>
+          </Card>
+        </TabsContent>
+      </Tabs>
+
+      {/* Add Alert Rule Dialog */}
+      <Dialog
+        open={showAddRule}
+        onOpenChange={(open) => {
+          if (savingRule && !open) return;
+          setShowAddRule(open);
+          if (!open) setRuleModalError("");
+        }}
+      >
+        <DialogContent className="max-w-md" preventClose={savingRule}>
+          <DialogHeader>
+            <DialogTitle>添加告警规则</DialogTitle>
+            <DialogDescription>
+              配置触发条件与可选 Webhook 地址（支持飞书、钉钉及通用 JSON 回调）。
+            </DialogDescription>
+          </DialogHeader>
+
+          {ruleModalError && (
+            <Alert variant="destructive">
+              <AlertCircle className="size-4" />
+              <AlertDescription>{ruleModalError}</AlertDescription>
+            </Alert>
+          )}
+
+          <form onSubmit={handleCreateRule} className="space-y-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="rule-name">规则名称 *</Label>
+              <Input
+                id="rule-name"
+                required
+                value={ruleName}
+                onChange={(e) => setRuleName(e.target.value)}
+                placeholder="例如：A100 显存告警"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <div className="space-y-1.5 sm:col-span-2">
+                <Label htmlFor="rule-type">规则类型</Label>
+                <Select
+                  value={ruleType}
+                  onValueChange={(v) => setRuleType(v as AlertRule["rule_type"])}
+                >
+                  <SelectTrigger id="rule-type">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {(Object.keys(RULE_TYPE_LABELS) as AlertRule["rule_type"][]).map(
+                      (key) => (
+                        <SelectItem key={key} value={key}>
+                          {RULE_TYPE_LABELS[key]}
+                        </SelectItem>
+                      )
+                    )}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="rule-threshold">阈值</Label>
+                <Input
+                  id="rule-threshold"
+                  type="number"
+                  value={threshold}
+                  onChange={(e) => setThreshold(e.target.value)}
+                  className="font-mono tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="rule-webhook">Webhook URL（可选）</Label>
+              <Input
+                id="rule-webhook"
+                value={webhookUrl}
+                onChange={(e) => setWebhookUrl(e.target.value)}
+                placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+                className="font-mono text-xs"
+              />
+            </div>
+
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setShowAddRule(false)}
+                disabled={savingRule}
+              >
+                取消
+              </Button>
+              <Button type="submit" size="sm" disabled={savingRule}>
+                {savingRule ? "保存中…" : "保存规则"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Confirm Mode Switch */}
+      <ConfirmDialog
+        open={!!pendingMode}
+        onOpenChange={(open) => {
+          if (!open) setPendingMode(null);
+        }}
+        title={
+          pendingMode === "live"
+            ? "切换至真实 Google Colab Live API？"
+            : "切换至本地 Sandbox 模拟模式？"
+        }
+        description={
+          pendingMode === "live"
+            ? "切换后，算力申请、文件与终端操作将直连真实的 Google Colab API，请确认已完成 Google OAuth 绑定。"
+            : "切换至 Sandbox 模式后，新建的算力与部署将运行在本地模拟环境，不会消耗真实 Colab 额度。"
+        }
+        confirmLabel="确认切换"
+        variant="default"
+        busy={switchingMode}
+        onConfirm={handleConfirmModeSwitch}
+      />
+
+      {/* Confirm Delete Alert Rule */}
+      <ConfirmDialog
+        open={!!deleteRuleTarget}
+        onOpenChange={(open) => {
+          if (!open) setDeleteRuleTarget(null);
+        }}
+        title="删除告警规则？"
+        description={
+          deleteRuleTarget
+            ? `确认删除告警规则「${deleteRuleTarget.name}」？删除后将不再按该条件触发通知。`
+            : ""
+        }
+        confirmLabel="确认删除"
+        busy={deletingRule}
+        onConfirm={handleConfirmDeleteRule}
+      />
     </div>
+  );
+}
+
+export default function SettingsPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="space-y-6">
+          <Skeleton className="h-14 w-full" />
+          <Skeleton className="h-64 w-full" />
+        </div>
+      }
+    >
+      <SettingsContent />
+    </Suspense>
   );
 }
