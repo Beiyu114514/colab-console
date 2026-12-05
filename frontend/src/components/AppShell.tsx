@@ -23,6 +23,7 @@ import {
   Menu,
   Rocket,
   Settings,
+  Sparkles,
   Terminal,
   Users,
   Wifi,
@@ -60,6 +61,7 @@ const GLOBAL_SSE_EVENTS = [
   "runtime_lost",
   "runtime_token_refreshed",
   "alert_triggered",
+  "recipes_synced",
 ] as const;
 
 type EventListenerFn = (eventType: string, payload: unknown) => void;
@@ -103,6 +105,7 @@ function getBreadcrumbs(pathname: string): { label: string; href?: string }[] {
   if (pathname.startsWith("/projects/")) {
     return [{ label: "项目部署", href: "/projects" }, { label: "项目控制室" }];
   }
+  if (pathname.startsWith("/recipes")) return [{ label: "一键配方" }];
   if (pathname.startsWith("/files")) return [{ label: "远程文件" }];
   if (pathname.startsWith("/terminal")) return [{ label: "在线终端" }];
   if (pathname.startsWith("/users")) return [{ label: "成员权限" }];
@@ -162,6 +165,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         { href: "/", label: "总览监控", icon: LayoutDashboard, show: true },
         { href: "/runtimes", label: "算力池", icon: Cpu, show: true },
         { href: "/projects", label: "项目部署", icon: Rocket, show: true },
+        { href: "/recipes", label: "一键配方", icon: Sparkles, show: true },
       ],
     },
     {

@@ -13,6 +13,7 @@ import {
   RefreshCw,
   Rocket,
   Search,
+  Sparkles,
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -246,6 +247,12 @@ export default function ProjectsPage() {
               />
               刷新
             </Button>
+            <Button variant="outline" size="sm" asChild>
+              <Link href="/recipes">
+                <Sparkles className="size-3.5" />
+                一键配方库
+              </Link>
+            </Button>
             {canOperate && (
               <Button
                 size="sm"
@@ -328,16 +335,24 @@ export default function ProjectsPage() {
           }
           action={
             projects.length === 0 && canOperate ? (
-              <Button
-                size="sm"
-                onClick={() => {
-                  setModalError("");
-                  setShowCreate(true);
-                }}
-              >
-                <Plus className="size-3.5" />
-                新建项目配方
-              </Button>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <Button variant="outline" size="sm" asChild>
+                  <Link href="/recipes">
+                    <Sparkles className="size-3.5" />
+                    浏览一键配方库
+                  </Link>
+                </Button>
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    setModalError("");
+                    setShowCreate(true);
+                  }}
+                >
+                  <Plus className="size-3.5" />
+                  新建项目配方
+                </Button>
+              </div>
             ) : projects.length > 0 ? (
               <Button
                 variant="outline"

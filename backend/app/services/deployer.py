@@ -17,9 +17,12 @@ from app.models.entities import Deployment, Project, RuntimeRecord, utcnow
 from app.models.schemas import DeploymentOut, DeployRequestIn
 from app.providers.base import ColabAPIError, RuntimeConnection
 from app.providers.registry import registry
+from app.services import notebook_runner
 from app.services.alert_service import trigger_alert
 from app.services.monitor import build_runtime_connection, sample_runtime, sanitize_public_url
 from app.services.scheduler import select_or_provision_runtime
+
+NOTEBOOK_RUNNER_SCRIPT = Path(notebook_runner.__file__).read_text(encoding="utf-8")
 
 _SCP_GIT_URL_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[A-Za-z0-9._/@~+-]+$")
 _GIT_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/@+-]+$")
@@ -218,30 +221,67 @@ def _resolve_checkpoint_target(
     return str(resolved)
 
 
-def _build_git_sync_script(workdir: str, repo_url: str, branch: str) -> str:
+def _validate_sparse_checkout_path(rel_path: str) -> str:
+    clean = (rel_path or "").strip()
+    if (
+        not clean
+        or clean.startswith(("-", "/", "\\"))
+        or "\\" in clean
+        or _has_control_chars(clean)
+    ):
+        raise ColabAPIError("Invalid sparse checkout path.", status_code=400, reason="INVALID_SPARSE_PATH")
+    parts = PurePosixPath(clean).parts
+    if not parts or any(seg in ("..", "/", "") for seg in parts) or parts == (".",):
+        raise ColabAPIError("Sparse checkout path must not traverse directories.", status_code=400, reason="INVALID_SPARSE_PATH")
+    return PurePosixPath(*parts).as_posix()
+
+
+def _build_git_sync_script(
+    workdir: str,
+    repo_url: str,
+    branch: str,
+    sparse_paths: Optional[list[str]] = None,
+) -> str:
     safe_repo = validate_git_repo_url(repo_url)
     safe_branch = validate_git_branch(branch)
-    cfg_json = json.dumps({"wd": workdir, "repo": safe_repo, "branch": safe_branch})
+    safe_sparse = [_validate_sparse_checkout_path(p) for p in (sparse_paths or []) if (p or "").strip()]
+    cfg_json = json.dumps(
+        {"wd": workdir, "repo": safe_repo, "branch": safe_branch, "sparse": safe_sparse}
+    )
     return (
-        "import json, os, subprocess, sys\n"
+        "import json, os, shutil, subprocess, sys\n"
         f"cfg = json.loads({cfg_json!r})\n"
         "wd = cfg['wd']\n"
         "repo = cfg['repo']\n"
         "branch = cfg['branch']\n"
-        "def _run(args):\n"
+        "sparse = cfg['sparse']\n"
+        "def _run(args, check=True):\n"
         "    r = subprocess.run(args, shell=False, capture_output=True, text=True)\n"
         "    if r.stdout:\n"
         "        print(r.stdout, end='')\n"
         "    if r.stderr:\n"
         "        print(r.stderr, end='', file=sys.stderr)\n"
-        "    if r.returncode != 0:\n"
+        "    if check and r.returncode != 0:\n"
         "        sys.exit(r.returncode)\n"
+        "    return r.returncode\n"
         "if os.path.isdir(os.path.join(wd, '.git')):\n"
+        "    if sparse:\n"
+        "        _run(['git', '-C', wd, 'sparse-checkout', 'add', '--', *sparse], check=False)\n"
         "    _run(['git', '-C', wd, 'fetch', 'origin'])\n"
         "    _run(['git', '-C', wd, 'checkout', branch])\n"
         "    _run(['git', '-C', wd, 'pull', '--ff-only', 'origin', '--', branch])\n"
         "else:\n"
-        "    _run(['git', 'clone', '--depth', '1', '--branch', branch, '--', repo, wd])\n"
+        "    cloned_sparse = False\n"
+        "    if sparse:\n"
+        "        rc = _run(['git', 'clone', '--depth', '1', '--filter=blob:none', '--no-checkout', '--branch', branch, '--', repo, wd], check=False)\n"
+        "        if rc == 0:\n"
+        "            rc2 = _run(['git', '-C', wd, 'sparse-checkout', 'set', '--no-cone', '--', *sparse], check=False)\n"
+        "            if rc2 == 0 and _run(['git', '-C', wd, 'checkout', branch], check=False) == 0:\n"
+        "                cloned_sparse = True\n"
+        "        if not cloned_sparse and os.path.exists(wd):\n"
+        "            shutil.rmtree(wd, ignore_errors=True)\n"
+        "    if not cloned_sparse:\n"
+        "        _run(['git', 'clone', '--depth', '1', '--branch', branch, '--', repo, wd])\n"
     )
 
 
@@ -297,7 +337,7 @@ def _build_checkpoint_sync_script(workdir: str, checkpoint_dir: str, target_uri:
 
 # Injected into the Colab runtime to run JOB / SERVICE workloads detached from the Jupyter kernel
 RUNNER_DAEMON_SCRIPT = r"""#!/usr/bin/env python3
-import datetime, json, os, re, shutil, signal, subprocess, sys, threading, time
+import datetime, hashlib, json, os, platform, re, shutil, signal, socket, subprocess, sys, threading, time, urllib.request
 
 cfg_path = sys.argv[1]
 with open(cfg_path, "r", encoding="utf-8") as f:
@@ -322,6 +362,7 @@ os.makedirs(os.path.dirname(log_path), exist_ok=True)
 env = os.environ.copy()
 for k, v in env_vars.items():
     env[str(k)] = str(v)
+env["COLAB_NOTEBOOK_RUNNER"] = os.path.join(os.path.dirname(os.path.abspath(__file__)), "notebook_runner.py")
 
 # Clean up config file containing decrypted env secrets immediately after loading
 try:
@@ -341,16 +382,34 @@ state = {
 }
 state_lock = threading.Lock()
 log_lock = threading.Lock()
+tunnel_lock = threading.Lock()
+run_started = threading.Event()
+run_finished = threading.Event()
+
+def _write_state_unlocked():
+    snapshot = dict(state)
+    tmp = f"{status_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as sf:
+        json.dump(snapshot, sf)
+    os.replace(tmp, status_path)
 
 def write_state(**updates):
     with state_lock:
         if updates:
             state.update(updates)
-        snapshot = dict(state)
-        tmp = f"{status_path}.{os.getpid()}.{threading.get_ident()}.tmp"
-        with open(tmp, "w", encoding="utf-8") as sf:
-            json.dump(snapshot, sf)
-        os.replace(tmp, status_path)
+        _write_state_unlocked()
+
+def has_public_url():
+    with state_lock:
+        return bool(state.get("public_url"))
+
+def claim_public_url(pub):
+    with state_lock:
+        if state.get("public_url"):
+            return False
+        state["public_url"] = pub
+        _write_state_unlocked()
+        return True
 
 log_fp = open(log_path, "a", encoding="utf-8", buffering=1)
 
@@ -401,7 +460,7 @@ def _signal_proc_group(proc, sig):
 
 def _handle_term(signum, frame):
     global stop_requested, stop_signal_num
-    # Lock-free & non-reentrant: never acquire state_lock/log_lock inside a signal handler.
+    # Lock-free & non-reentrant: never acquire state_lock/log_lock/tunnel_lock inside a signal handler.
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     stop_signal_num = signum
@@ -412,19 +471,39 @@ def _handle_term(signum, frame):
 def _stop_watchdog():
     while not stop_requested:
         time.sleep(0.15)
-    _terminate_proc_group(tunnel_proc, timeout=2)
+    with tunnel_lock:
+        tp = tunnel_proc
+    _terminate_proc_group(tp, timeout=2)
     _terminate_proc_group(child, timeout=5)
 
 signal.signal(signal.SIGTERM, _handle_term)
 signal.signal(signal.SIGINT, _handle_term)
 threading.Thread(target=_stop_watchdog, daemon=True).start()
 
+_TUNNEL_URL_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+_CLOUDFLARED_VERSION = "2026.12.0"
+_CLOUDFLARED_SHA256 = {
+    "amd64": "55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef",
+    "arm64": "113022beb797eb4bb1fa4a32f451aac7ea013dbfad1a55ee22b59c424bf2d373",
+}
+_CLOUDFLARED_MAX_BYTES = 128 * 1024 * 1024
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fp:
+        while True:
+            chunk = fp.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
 def run_streaming(cmd, phase_label):
     global child
     if stop_requested:
         return 0
     log_line(f"[{phase_label}] $ {cmd}")
-    child = subprocess.Popen(
+    proc = subprocess.Popen(
         cmd,
         shell=True,
         cwd=workdir,
@@ -435,55 +514,169 @@ def run_streaming(cmd, phase_label):
         bufsize=1,
         start_new_session=True,
     )
-    write_state(child_pid=child.pid)
-    if stop_requested:
-        _signal_proc_group(child, signal.SIGTERM)
-    assert child.stdout is not None
-    for line in child.stdout:
-        with log_lock:
-            if not log_fp.closed:
-                log_fp.write(line)
-                log_fp.flush()
+    child = proc
+    if phase_label == "RUN":
+        run_started.set()
+    write_state(child_pid=proc.pid)
+    try:
         if stop_requested:
-            break
-    return child.wait()
+            _signal_proc_group(proc, signal.SIGTERM)
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            with log_lock:
+                if not log_fp.closed:
+                    log_fp.write(line)
+                    log_fp.flush()
+            if kind == "SERVICE" and enable_tunnel:
+                m = _TUNNEL_URL_RE.search(line)
+                if m:
+                    pub = m.group(0)
+                    if claim_public_url(pub):
+                        log_line(f"[TUNNEL] Captured public URL from workload output: {pub}")
+            if stop_requested:
+                break
+        return proc.wait()
+    finally:
+        if phase_label == "RUN":
+            run_finished.set()
+        if child is proc:
+            child = None
+
+def _detect_cloudflared_arch():
+    mach = platform.machine().lower()
+    if mach in ("x86_64", "amd64"):
+        return "amd64"
+    if mach in ("aarch64", "arm64"):
+        return "arm64"
+    return None
+
+def _ensure_cloudflared():
+    cf = shutil.which("cloudflared")
+    if cf:
+        return cf
+    arch = _detect_cloudflared_arch()
+    if not arch:
+        log_line(f"[TUNNEL] Unsupported CPU architecture for automatic cloudflared download: {platform.machine()}")
+        return None
+    expected_sha = _CLOUDFLARED_SHA256[arch]
+    local_cf = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        f"cloudflared-{_CLOUDFLARED_VERSION}-linux-{arch}",
+    )
+    if os.path.isfile(local_cf) and os.access(local_cf, os.X_OK):
+        try:
+            if _sha256_file(local_cf) == expected_sha:
+                return local_cf
+            log_line("[TUNNEL] Cached cloudflared binary failed checksum; re-downloading...")
+        except OSError:
+            pass
+    url = f"https://github.com/cloudflare/cloudflared/releases/download/{_CLOUDFLARED_VERSION}/cloudflared-linux-{arch}"
+    tmp_cf = f"{local_cf}.{os.getpid()}.{threading.get_ident()}.tmp"
+    replaced = False
+    try:
+        log_line(f"[TUNNEL] cloudflared not found on PATH; downloading pinned release {_CLOUDFLARED_VERSION} ({arch})...")
+        req = urllib.request.Request(url, headers={"User-Agent": "colab-console-runner"})
+        h = hashlib.sha256()
+        total = 0
+        with urllib.request.urlopen(req, timeout=30) as resp, open(tmp_cf, "wb") as out_fp:
+            while True:
+                if stop_requested or run_finished.is_set():
+                    return None
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _CLOUDFLARED_MAX_BYTES:
+                    raise ValueError("cloudflared download exceeded maximum allowed size")
+                h.update(chunk)
+                out_fp.write(chunk)
+        actual_sha = h.hexdigest()
+        if actual_sha != expected_sha:
+            raise ValueError(f"cloudflared SHA-256 mismatch (expected {expected_sha}, got {actual_sha})")
+        os.chmod(tmp_cf, 0o755)
+        os.replace(tmp_cf, local_cf)
+        replaced = True
+        log_line(f"[TUNNEL] cloudflared {_CLOUDFLARED_VERSION} verified and installed at {local_cf}")
+        return local_cf
+    except Exception as exc:
+        log_line(f"[TUNNEL] Failed to download/verify cloudflared automatically: {exc}")
+        return None
+    finally:
+        if not replaced and os.path.exists(tmp_cf):
+            try:
+                os.remove(tmp_cf)
+            except OSError:
+                pass
+
+def _wait_for_local_port(port):
+    while not stop_requested and not run_finished.is_set() and not run_started.is_set():
+        time.sleep(0.05)
+    while not stop_requested and not run_finished.is_set():
+        cur = child
+        if cur is not None and cur.poll() is not None:
+            return False
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(1.0)
+        try:
+            if s.connect_ex(("127.0.0.1", int(port))) == 0:
+                return True
+        except OSError:
+            pass
+        finally:
+            s.close()
+        time.sleep(1.0)
+    return False
 
 def start_tunnel_watcher():
     global tunnel_proc
     if not (kind == "SERVICE" and enable_tunnel and health_port):
         return
-    cf = shutil.which("cloudflared")
-    if cf and not is_mock:
-        log_line(f"[TUNNEL] Starting cloudflared tunnel for 127.0.0.1:{health_port} ...")
-        tunnel_proc = subprocess.Popen(
-            [cf, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{health_port}"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-            start_new_session=True,
-        )
-        url_re = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
-        def _watch():
-            assert tunnel_proc and tunnel_proc.stdout
-            for line in tunnel_proc.stdout:
-                m = url_re.search(line)
+    if not is_mock:
+        log_line(f"[TUNNEL] Waiting for local service on 127.0.0.1:{health_port} ...")
+        if not _wait_for_local_port(health_port) or stop_requested or run_finished.is_set():
+            return
+        if has_public_url():
+            return
+        cf = _ensure_cloudflared()
+        if not cf:
+            return
+        with tunnel_lock:
+            if stop_requested or run_finished.is_set() or has_public_url():
+                return
+            log_line(f"[TUNNEL] Starting cloudflared tunnel for 127.0.0.1:{health_port} ...")
+            proc = subprocess.Popen(
+                [cf, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{health_port}"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+            )
+            tunnel_proc = proc
+        def _watch(tproc):
+            assert tproc.stdout is not None
+            for line in tproc.stdout:
+                m = _TUNNEL_URL_RE.search(line)
                 if m:
                     pub = m.group(0)
                     write_state(public_url=pub)
                     log_line(f"[TUNNEL] Public URL ready: {pub}")
-        threading.Thread(target=_watch, daemon=True).start()
+        threading.Thread(target=_watch, args=(proc,), daemon=True).start()
     elif is_mock:
         time.sleep(0.5)
+        if stop_requested or run_finished.is_set():
+            return
         pub = f"http://127.0.0.1:{health_port}"
-        write_state(public_url=pub)
-        log_line(f"[TUNNEL] Sandbox service endpoint exposed at {pub}")
+        if claim_public_url(pub):
+            log_line(f"[TUNNEL] Sandbox service endpoint exposed at {pub}")
 
 try:
     if install_cmd:
         rc = run_streaming(install_cmd, "BUILD")
         if stop_requested:
-            _terminate_proc_group(tunnel_proc, timeout=2)
+            with tunnel_lock:
+                tp = tunnel_proc
+            _terminate_proc_group(tp, timeout=2)
             _terminate_proc_group(child, timeout=5)
             log_line(f"[RUNNER] Received signal {stop_signal_num}, stopping workload...")
             write_state(status="STOPPED", exit_code=0)
@@ -494,7 +687,9 @@ try:
             sys.exit(rc)
 
     if stop_requested:
-        _terminate_proc_group(tunnel_proc, timeout=2)
+        with tunnel_lock:
+            tp = tunnel_proc
+        _terminate_proc_group(tp, timeout=2)
         _terminate_proc_group(child, timeout=5)
         log_line(f"[RUNNER] Received signal {stop_signal_num}, stopping workload...")
         write_state(status="STOPPED", exit_code=0)
@@ -504,7 +699,10 @@ try:
     threading.Thread(target=start_tunnel_watcher, daemon=True).start()
 
     rc = run_streaming(start_cmd, "RUN")
-    _terminate_proc_group(tunnel_proc, timeout=2)
+    run_finished.set()
+    with tunnel_lock:
+        tp = tunnel_proc
+    _terminate_proc_group(tp, timeout=2)
     if stop_requested:
         _terminate_proc_group(child, timeout=5)
         log_line(f"[RUNNER] Received signal {stop_signal_num}, stopping workload...")
@@ -514,6 +712,7 @@ try:
     write_state(exit_code=rc, status=final_status)
     log_line(f"[RUNNER] Process exited with code {rc} -> status={final_status}")
 finally:
+    run_finished.set()
     with log_lock:
         if not log_fp.closed:
             log_fp.close()
@@ -558,6 +757,7 @@ def _runtime_paths(provider_mode: str, runtime_resource: str, project_slug: str,
             "os_workdir": f"{root}/content/projects/{project_slug}",
             "j_daemon": "tmp/colab_console/runner_daemon.py",
             "os_daemon": f"{root}/tmp/colab_console/runner_daemon.py",
+            "j_notebook_runner": "tmp/colab_console/notebook_runner.py",
             "j_cfg": f"tmp/colab_console/{dep_id}.cfg.json",
             "os_cfg": f"{root}/tmp/colab_console/{dep_id}.cfg.json",
             "j_log": f"tmp/colab_console/{dep_id}.log",
@@ -569,6 +769,7 @@ def _runtime_paths(provider_mode: str, runtime_resource: str, project_slug: str,
         "os_workdir": f"/content/projects/{project_slug}",
         "j_daemon": "tmp/colab_console/runner_daemon.py",
         "os_daemon": "/tmp/colab_console/runner_daemon.py",
+        "j_notebook_runner": "tmp/colab_console/notebook_runner.py",
         "j_cfg": f"tmp/colab_console/{dep_id}.cfg.json",
         "os_cfg": f"/tmp/colab_console/{dep_id}.cfg.json",
         "j_log": f"tmp/colab_console/{dep_id}.log",
@@ -670,6 +871,8 @@ async def _execute_deployment_pipeline(deployment_id: str, restore_checkpoint: b
             await jupyter.ensure_directory(conn, paths["j_workdir"])
             await jupyter.ensure_directory(conn, "tmp/colab_console")
 
+            env_vars = vault.decrypt_json(project.enc_env_json) if project.enc_env_json else {}
+
             # 1. Code sync
             if project.source_type == "INLINE" and project.inline_script.strip():
                 await jupyter.upload_file(
@@ -679,16 +882,35 @@ async def _execute_deployment_pipeline(deployment_id: str, restore_checkpoint: b
                 )
                 await event_bus.publish_log_line(dep.id, "[SYNC] Uploaded inline script -> main.py\n")
             elif project.source_type == "GIT" and project.repo_url.strip():
-                git_code = _build_git_sync_script(
-                    paths["os_workdir"],
-                    project.repo_url,
-                    project.branch,
-                )
-                res = await jupyter.execute_python(conn, git_code, timeout_seconds=120.0)
-                if res.stdout:
-                    await event_bus.publish_log_line(dep.id, res.stdout)
-                if res.exit_code != 0:
-                    raise ColabAPIError(f"Git sync failed: {res.stderr or res.error_value}", status_code=500)
+                if rt.provider_mode == "mock" and env_vars.get("COLAB_RECIPE_ID"):
+                    await event_bus.publish_log_line(
+                        dep.id,
+                        f"[SYNC] Sandbox mode: skipping remote git clone for recipe {env_vars.get('COLAB_RECIPE_ID')}\n",
+                    )
+                else:
+                    sparse_paths: list[str] = []
+                    nb_path = (env_vars.get("COLAB_NOTEBOOK_PATH") or "").strip()
+                    if nb_path:
+                        sparse_paths.append(nb_path)
+                        raw_wfs = (env_vars.get("COLAB_WORKFLOW_FILES") or "").strip()
+                        if raw_wfs:
+                            try:
+                                parsed_wfs = json.loads(raw_wfs)
+                                if isinstance(parsed_wfs, list):
+                                    sparse_paths.extend(str(w) for w in parsed_wfs if isinstance(w, str) and w.strip())
+                            except json.JSONDecodeError:
+                                pass
+                    git_code = _build_git_sync_script(
+                        paths["os_workdir"],
+                        project.repo_url,
+                        project.branch,
+                        sparse_paths=sparse_paths or None,
+                    )
+                    res = await jupyter.execute_python(conn, git_code, timeout_seconds=120.0)
+                    if res.stdout:
+                        await event_bus.publish_log_line(dep.id, res.stdout)
+                    if res.exit_code != 0:
+                        raise ColabAPIError(f"Git sync failed: {res.stderr or res.error_value}", status_code=500)
             else:
                 await event_bus.publish_log_line(dep.id, "[SYNC] Using existing files in project workspace\n")
 
@@ -714,9 +936,9 @@ async def _execute_deployment_pipeline(deployment_id: str, restore_checkpoint: b
                         status_code=500,
                     )
 
-            # 3. Upload runner_daemon.py and single-use cfg JSON
+            # 3. Upload runner_daemon.py, notebook_runner.py, and single-use cfg JSON
             await jupyter.upload_file(conn, paths["j_daemon"], RUNNER_DAEMON_SCRIPT.encode("utf-8"))
-            env_vars = vault.decrypt_json(project.enc_env_json) if project.enc_env_json else {}
+            await jupyter.upload_file(conn, paths["j_notebook_runner"], NOTEBOOK_RUNNER_SCRIPT.encode("utf-8"))
             cfg_payload = {
                 "deployment_id": dep.id,
                 "workdir": paths["os_workdir"],

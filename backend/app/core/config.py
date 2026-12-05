@@ -61,6 +61,11 @@ class Settings(BaseSettings):
     token_refresh_lead_seconds: int = 600
     metric_retention_days: int = 7
 
+    # Recipe catalog upstream sync (Isi-dev/Google-Colab_Notebooks)
+    recipe_auto_sync_enabled: bool = False
+    recipe_auto_sync_interval_minutes: int = 360
+    recipe_sync_github_token: str = ""
+
     @property
     def allowed_origins(self) -> list[str]:
         fe = self.frontend_url.strip().rstrip("/")

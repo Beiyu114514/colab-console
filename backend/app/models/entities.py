@@ -203,3 +203,27 @@ class UserSession(SQLModel, table=True):
     revoked: bool = Field(default=False)
     created_at: datetime = Field(default_factory=utcnow, sa_type=UTCDateTime)
     last_used_at: datetime = Field(default_factory=utcnow, sa_type=UTCDateTime)
+
+
+class RecipeSyncState(SQLModel, table=True):
+    __tablename__ = "recipe_sync_states"
+
+    id: str = Field(default="isi-dev-notebooks", primary_key=True)
+    repo_owner: str = Field(default="Isi-dev")
+    repo_name: str = Field(default="Google-Colab_Notebooks")
+    branch: str = Field(default="main")
+    auto_sync_enabled: bool = Field(default=False)
+    sync_interval_minutes: int = Field(default=360)
+    status: str = Field(default="idle")  # idle | syncing | ok | error
+    last_sync_trigger: str = Field(default="")  # manual | auto | ""
+    last_synced_at: Optional[datetime] = Field(default=None, sa_type=UTCDateTime)
+    last_attempt_at: Optional[datetime] = Field(default=None, sa_type=UTCDateTime)
+    next_sync_at: Optional[datetime] = Field(default=None, sa_type=UTCDateTime)
+    last_tree_sha: str = Field(default="")
+    last_error: str = Field(default="")
+    total_recipes: int = Field(default=0)
+    added_count: int = Field(default=0)
+    updated_count: int = Field(default=0)
+    removed_count: int = Field(default=0)
+    synced_catalog_json: str = Field(default="")
+    updated_at: datetime = Field(default_factory=utcnow, sa_type=UTCDateTime)

@@ -10,6 +10,12 @@ import type {
   LoginResponse,
   MetricSample,
   ProjectItem,
+  RecipeCatalog,
+  RecipeItem,
+  RecipeLaunchRequest,
+  RecipeLaunchResponse,
+  RecipeSyncResult,
+  RecipeSyncStatus,
   RuntimeItem,
   RuntimeSpec,
   SystemStatus,
@@ -368,6 +374,46 @@ export const api = {
     request<{ deployment_id: string; content: string; next_offset: number; status: string }>(
       `/api/v1/deployments/${id}/logs?offset=${offset}`
     ),
+
+  // One-click recipes catalog
+  listRecipes: (params?: {
+    category?: string;
+    launch_mode?: string;
+    kind?: string;
+    accelerator?: string;
+    featured?: boolean;
+    q?: string;
+  }) => {
+    const q = new URLSearchParams();
+    if (params?.category) q.set("category", params.category);
+    if (params?.launch_mode) q.set("launch_mode", params.launch_mode);
+    if (params?.kind) q.set("kind", params.kind);
+    if (params?.accelerator) q.set("accelerator", params.accelerator);
+    if (params?.featured !== undefined) q.set("featured", String(params.featured));
+    if (params?.q) q.set("q", params.q);
+    const qs = q.toString();
+    return request<RecipeCatalog>(`/api/v1/recipes${qs ? `?${qs}` : ""}`);
+  },
+  getRecipe: (recipeId: string) => request<RecipeItem>(`/api/v1/recipes/${encodeURIComponent(recipeId)}`),
+  getRecipeSyncStatus: () => request<RecipeSyncStatus>("/api/v1/recipes/sync"),
+  syncRecipes: (force = true) =>
+    request<RecipeSyncResult>("/api/v1/recipes/sync", {
+      method: "POST",
+      body: JSON.stringify({ force }),
+    }),
+  updateRecipeSyncConfig: (body: {
+    auto_sync_enabled?: boolean;
+    sync_interval_minutes?: number;
+  }) =>
+    request<RecipeSyncStatus>("/api/v1/recipes/sync/config", {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  launchRecipe: (recipeId: string, body: RecipeLaunchRequest = {}) =>
+    request<RecipeLaunchResponse>(`/api/v1/recipes/${encodeURIComponent(recipeId)}/launch`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 
   // Files
   listFiles: (runtimeId: string, path = "content") =>

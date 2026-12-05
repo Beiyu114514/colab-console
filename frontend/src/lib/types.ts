@@ -181,3 +181,114 @@ export interface LoginResponse {
   expires_at: string;
   user: ConsoleUser;
 }
+
+export type RecipeLaunchMode = "comfyui" | "gradio" | "notebook";
+
+export interface RecipeParam {
+  key: string;
+  label: string;
+  type: "boolean" | "string" | "textarea" | "number";
+  default: boolean | number | string;
+  description: string;
+}
+
+export interface RecipeItem {
+  id: string;
+  name: string;
+  description: string;
+  upstream_info: string;
+  category: string;
+  category_label: string;
+  featured: boolean;
+  is_latest: boolean;
+  launch_mode: RecipeLaunchMode;
+  kind: "JOB" | "SERVICE";
+  source_repo: string;
+  source_branch: string;
+  notebook_path: string;
+  source_url: string;
+  colab_url: string;
+  workflow_files: string[];
+  recommended_variant: string;
+  recommended_accelerator: string;
+  recommended_shape: string;
+  min_free_vram_mb: number;
+  exclusive_runtime: boolean;
+  health_port: number | null;
+  health_path: string;
+  enable_tunnel: boolean;
+  supports_hf_token: boolean;
+  supports_civitai_token: boolean;
+  requires_input_media: boolean;
+  tags: string[];
+  params: RecipeParam[];
+  notes: string;
+  imported_project_id: string | null;
+  imported_project_name: string | null;
+}
+
+export interface RecipeCategorySummary {
+  key: string;
+  label: string;
+  count: number;
+}
+
+export interface RecipeSyncStatus {
+  repo_url: string;
+  branch: string;
+  auto_sync_enabled: boolean;
+  sync_interval_minutes: number;
+  status: "idle" | "syncing" | "ok" | "error";
+  last_sync_trigger: string;
+  last_synced_at: string | null;
+  last_attempt_at: string | null;
+  next_sync_at: string | null;
+  last_tree_sha: string;
+  last_error: string;
+  total_recipes: number;
+  added_count: number;
+  updated_count: number;
+  removed_count: number;
+  using_synced_snapshot: boolean;
+}
+
+export interface RecipeSyncResult {
+  changed: boolean;
+  sync_status: RecipeSyncStatus;
+}
+
+export interface RecipeCatalog {
+  source_repo_url: string;
+  total: number;
+  filtered: number;
+  service_count: number;
+  job_count: number;
+  featured_count: number;
+  categories: RecipeCategorySummary[];
+  sync_status: RecipeSyncStatus;
+  items: RecipeItem[];
+}
+
+export interface RecipeLaunchRequest {
+  project_name?: string | null;
+  preferred_accelerator?: string | null;
+  preferred_shape?: "SHAPE_STANDARD" | "SHAPE_HIGHMEM" | null;
+  exclusive_runtime?: boolean | null;
+  enable_tunnel?: boolean | null;
+  runtime_id?: string | null;
+  force_new_runtime?: boolean;
+  deploy_now?: boolean;
+  reuse_existing_project?: boolean;
+  hf_token?: string | null;
+  civitai_token?: string | null;
+  input_media?: string | null;
+  notebook_params?: Record<string, boolean | number | string>;
+  extra_env_vars?: Record<string, string>;
+}
+
+export interface RecipeLaunchResponse {
+  recipe_id: string;
+  project: ProjectItem;
+  deployment: DeploymentItem | null;
+  reused_project: boolean;
+}

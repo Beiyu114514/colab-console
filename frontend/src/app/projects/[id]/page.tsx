@@ -461,6 +461,17 @@ export default function ProjectDetailPage() {
                     <dt className="text-muted-foreground">代码源</dt>
                     <dd className="font-mono text-foreground">{project.source_type}</dd>
                   </div>
+                  {project.repo_url && (
+                    <div className="flex items-center justify-between gap-3">
+                      <dt className="shrink-0 text-muted-foreground">Git 仓库</dt>
+                      <dd
+                        className="truncate font-mono text-foreground"
+                        title={`${project.repo_url} (${project.branch})`}
+                      >
+                        {project.repo_url.replace(/^https?:\/\//, "").replace(/\.git$/, "")}
+                      </dd>
+                    </div>
+                  )}
                   <div className="flex items-center justify-between gap-3">
                     <dt className="shrink-0 text-muted-foreground">启动命令</dt>
                     <dd className="truncate font-mono text-foreground">{project.start_cmd}</dd>

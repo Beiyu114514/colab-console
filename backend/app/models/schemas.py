@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from typing import Annotated, Literal, Optional
+from typing import Annotated, Literal, Optional, Union
 
 from pydantic import AfterValidator, BaseModel, Field, PlainSerializer, field_validator
 
@@ -323,6 +323,128 @@ class UserUpdateIn(BaseModel):
 class ChangePasswordIn(BaseModel):
     current_password: str = Field(min_length=1, max_length=128)
     new_password: str = Field(min_length=8, max_length=128)
+
+
+RecipeLaunchMode = Literal["comfyui", "gradio", "notebook"]
+RecipeParamType = Literal["boolean", "string", "textarea", "number"]
+
+
+class RecipeParamOut(BaseModel):
+    key: str
+    label: str
+    type: RecipeParamType = "string"
+    default: Union[bool, int, float, str] = ""
+    description: str = ""
+
+
+class RecipeOut(BaseModel):
+    id: str
+    name: str
+    description: str
+    upstream_info: str
+    category: str
+    category_label: str
+    featured: bool = False
+    is_latest: bool = False
+    launch_mode: RecipeLaunchMode
+    kind: Literal["JOB", "SERVICE"]
+    source_repo: str
+    source_branch: str
+    notebook_path: str
+    source_url: str
+    colab_url: str
+    workflow_files: list[str] = Field(default_factory=list)
+    recommended_variant: str = "VARIANT_GPU"
+    recommended_accelerator: str = "T4"
+    recommended_shape: str = "SHAPE_STANDARD"
+    min_free_vram_mb: int = 10240
+    exclusive_runtime: bool = True
+    health_port: Optional[int] = None
+    health_path: str = "/health"
+    enable_tunnel: bool = False
+    supports_hf_token: bool = False
+    supports_civitai_token: bool = False
+    requires_input_media: bool = False
+    tags: list[str] = Field(default_factory=list)
+    params: list[RecipeParamOut] = Field(default_factory=list)
+    notes: str = ""
+    imported_project_id: Optional[str] = None
+    imported_project_name: Optional[str] = None
+
+
+class RecipeCategorySummaryOut(BaseModel):
+    key: str
+    label: str
+    count: int
+
+
+class RecipeSyncStatusOut(BaseModel):
+    repo_url: str
+    branch: str
+    auto_sync_enabled: bool
+    sync_interval_minutes: int
+    status: Literal["idle", "syncing", "ok", "error"]
+    last_sync_trigger: str = ""
+    last_synced_at: Optional[UTCDatetime] = None
+    last_attempt_at: Optional[UTCDatetime] = None
+    next_sync_at: Optional[UTCDatetime] = None
+    last_tree_sha: str = ""
+    last_error: str = ""
+    total_recipes: int
+    added_count: int = 0
+    updated_count: int = 0
+    removed_count: int = 0
+    using_synced_snapshot: bool = False
+
+
+class RecipeSyncConfigIn(BaseModel):
+    auto_sync_enabled: Optional[bool] = None
+    sync_interval_minutes: Optional[int] = Field(default=None, ge=15, le=10080)
+
+
+class RecipeSyncTriggerIn(BaseModel):
+    force: bool = True
+
+
+class RecipeSyncResultOut(BaseModel):
+    changed: bool
+    sync_status: RecipeSyncStatusOut
+
+
+class RecipeCatalogOut(BaseModel):
+    source_repo_url: str
+    total: int
+    filtered: int
+    service_count: int
+    job_count: int
+    featured_count: int
+    categories: list[RecipeCategorySummaryOut]
+    sync_status: RecipeSyncStatusOut
+    items: list[RecipeOut]
+
+
+class RecipeLaunchIn(BaseModel):
+    project_name: Optional[str] = Field(default=None, max_length=120)
+    preferred_accelerator: Optional[str] = None
+    preferred_shape: Optional[Literal["SHAPE_STANDARD", "SHAPE_HIGHMEM"]] = None
+    exclusive_runtime: Optional[bool] = None
+    enable_tunnel: Optional[bool] = None
+    runtime_id: Optional[str] = None
+    force_new_runtime: bool = False
+    deploy_now: bool = True
+    reuse_existing_project: bool = True
+    hf_token: Optional[str] = Field(default=None, max_length=512)
+    civitai_token: Optional[str] = Field(default=None, max_length=512)
+    input_media: Optional[str] = Field(default=None, max_length=2048)
+    notebook_params: dict[str, Union[bool, int, float, str]] = Field(default_factory=dict)
+    extra_env_vars: dict[str, str] = Field(default_factory=dict)
+
+
+class RecipeLaunchOut(BaseModel):
+    recipe_id: str
+    project: ProjectOut
+    deployment: Optional[DeploymentOut] = None
+    reused_project: bool = False
 
 
 ProjectOut.model_rebuild()
