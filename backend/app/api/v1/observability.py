@@ -1,0 +1,170 @@
+import asyncio
+from datetime import timedelta
+import json
+
+from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel
+from sqlmodel import Session, select
+from sse_starlette.sse import EventSourceResponse
+
+from app.core.db import get_session
+from app.core.events import event_bus
+from app.core.security import require_admin, require_viewer
+from app.models.entities import AlertEvent, AlertRule, Deployment, MetricSample, Project, RuntimeRecord, User, utcnow
+from app.models.schemas import AlertEventOut, AlertRuleCreateIn, AlertRuleOut, DashboardSummaryOut
+from app.providers.base import ColabAPIError
+from app.providers.registry import registry
+
+router = APIRouter(prefix="/api/v1", tags=["observability"])
+
+
+class AlertRuleToggleIn(BaseModel):
+    enabled: bool
+    threshold: float | None = None
+    webhook_url: str | None = None
+
+
+@router.get("/dashboard/summary", response_model=DashboardSummaryOut)
+async def get_dashboard_summary(
+    _user: User = Depends(require_viewer),
+    session: Session = Depends(get_session),
+) -> DashboardSummaryOut:
+    runtimes = session.exec(
+        select(RuntimeRecord).where(
+            RuntimeRecord.provider_mode == registry.mode,
+            RuntimeRecord.status != "DELETED",
+        )
+    ).all()
+    ready_runtimes = [r for r in runtimes if r.status == "READY"]
+    projects = session.exec(select(Project)).all()
+    running_deps = session.exec(
+        select(Deployment).where(
+            Deployment.status.in_(["SYNCING", "BUILDING", "RUNNING"])  # type: ignore[attr-defined]
+        )
+    ).all()
+    recent_alerts = session.exec(
+        select(AlertEvent).where(AlertEvent.created_at >= utcnow() - timedelta(hours=24))
+    ).all()
+
+    utils: list[float] = []
+    vram_used = 0.0
+    vram_total = 0.0
+    for rt in ready_runtimes:
+        m = session.exec(
+            select(MetricSample)
+            .where(MetricSample.runtime_id == rt.id)
+            .order_by(MetricSample.ts.desc())
+        ).first()
+        if m:
+            if m.gpu_mem_total_mb > 0:
+                utils.append(m.gpu_util_pct)
+                vram_used += m.gpu_mem_used_mb
+                vram_total += m.gpu_mem_total_mb
+
+    avg_gpu = round(sum(utils) / len(utils), 1) if utils else 0.0
+    return DashboardSummaryOut(
+        total_runtimes=len(runtimes),
+        ready_runtimes=len(ready_runtimes),
+        total_projects=len(projects),
+        running_deployments=len(running_deps),
+        active_alerts_24h=len(recent_alerts),
+        avg_gpu_util_pct=avg_gpu,
+        total_vram_used_mb=round(vram_used, 1),
+        total_vram_total_mb=round(vram_total, 1),
+    )
+
+
+@router.get("/alerts/rules", response_model=list[AlertRuleOut])
+async def list_alert_rules(
+    _user: User = Depends(require_viewer),
+    session: Session = Depends(get_session),
+) -> list[AlertRuleOut]:
+    rows = session.exec(select(AlertRule).order_by(AlertRule.created_at.desc())).all()
+    return [AlertRuleOut(**r.model_dump()) for r in rows]
+
+
+@router.post("/alerts/rules", response_model=AlertRuleOut)
+async def create_alert_rule(
+    body: AlertRuleCreateIn,
+    _admin: User = Depends(require_admin),
+    session: Session = Depends(get_session),
+) -> AlertRuleOut:
+    rule = AlertRule(
+        name=body.name.strip(),
+        rule_type=body.rule_type,
+        threshold=body.threshold,
+        webhook_url=body.webhook_url.strip(),
+        enabled=body.enabled,
+    )
+    session.add(rule)
+    session.commit()
+    session.refresh(rule)
+    return AlertRuleOut(**rule.model_dump())
+
+
+@router.patch("/alerts/rules/{rule_id}", response_model=AlertRuleOut)
+async def update_alert_rule(
+    rule_id: str,
+    body: AlertRuleToggleIn,
+    _admin: User = Depends(require_admin),
+    session: Session = Depends(get_session),
+) -> AlertRuleOut:
+    rule = session.get(AlertRule, rule_id)
+    if not rule:
+        raise ColabAPIError("Alert rule not found", status_code=404)
+    rule.enabled = body.enabled
+    if body.threshold is not None:
+        rule.threshold = body.threshold
+    if body.webhook_url is not None:
+        rule.webhook_url = body.webhook_url.strip()
+    session.add(rule)
+    session.commit()
+    session.refresh(rule)
+    return AlertRuleOut(**rule.model_dump())
+
+
+@router.delete("/alerts/rules/{rule_id}")
+async def delete_alert_rule(
+    rule_id: str,
+    _admin: User = Depends(require_admin),
+    session: Session = Depends(get_session),
+) -> dict[str, str]:
+    rule = session.get(AlertRule, rule_id)
+    if not rule:
+        raise ColabAPIError("Alert rule not found", status_code=404)
+    session.delete(rule)
+    session.commit()
+    return {"status": "deleted", "rule_id": rule_id}
+
+
+@router.get("/alerts/events", response_model=list[AlertEventOut])
+async def list_alert_events(
+    limit: int = Query(default=50, ge=1, le=200),
+    _user: User = Depends(require_viewer),
+    session: Session = Depends(get_session),
+) -> list[AlertEventOut]:
+    rows = session.exec(select(AlertEvent).order_by(AlertEvent.created_at.desc()).limit(limit)).all()
+    return [AlertEventOut(**e.model_dump()) for e in rows]
+
+
+@router.get("/events/stream")
+async def stream_global_events(
+    request: Request,
+    _user: User = Depends(require_viewer),
+):
+    async def _gen():
+        q = event_bus.subscribe_global()
+        try:
+            yield {"event": "connected", "data": json.dumps({"status": "ok"})}
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    msg = await asyncio.wait_for(q.get(), timeout=20.0)
+                    yield {"event": msg["type"], "data": json.dumps(msg)}
+                except TimeoutError:
+                    yield {"event": "ping", "data": "{}"}
+        finally:
+            event_bus.unsubscribe_global(q)
+
+    return EventSourceResponse(_gen())

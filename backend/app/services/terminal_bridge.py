@@ -1,0 +1,243 @@
+import asyncio
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import struct
+import termios
+
+from fastapi import WebSocket, WebSocketDisconnect
+import websockets
+
+from app.core.config import get_settings
+from app.models.entities import RuntimeRecord
+from app.providers.base import RuntimeConnection
+from app.providers.registry import registry
+from app.services.monitor import build_runtime_connection
+
+
+def _to_ws_url(http_url: str) -> str:
+    url = http_url.rstrip("/")
+    if url.startswith("https://"):
+        return "wss://" + url[len("https://") :]
+    if url.startswith("http://"):
+        return "ws://" + url[len("http://") :]
+    return url
+
+
+async def bridge_terminal_websocket(websocket: WebSocket, runtime: RuntimeRecord) -> None:
+    """
+    Dual-mode interactive terminal bridge:
+    - Mock mode: real local PTY (/bin/bash) rooted at the sandbox runtime's /content directory.
+    - Live mode: attempts native Colab /colab/tty WebSocket first; falls back to Jupyter Kernel interactive shell.
+    """
+    await websocket.accept()
+    conn = build_runtime_connection(runtime)
+
+    if runtime.provider_mode == "mock":
+        await _bridge_mock_pty(websocket, runtime, conn)
+        return
+
+    # Live mode: try native /colab/tty first (mirrors googlecolab/colab-vscode protocol)
+    try:
+        await _bridge_live_colab_tty(websocket, conn)
+        return
+    except Exception as exc:
+        await websocket.send_json(
+            {
+                "type": "output",
+                "data": (
+                    f"\r\n\x1b[33m[Colab Console] Native /colab/tty unavailable ({exc}); "
+                    f"falling back to Jupyter Kernel shell mode.\x1b[0m\r\n"
+                ),
+            }
+        )
+        await _bridge_jupyter_kernel_shell(websocket, conn)
+
+
+async def _bridge_mock_pty(
+    websocket: WebSocket,
+    runtime: RuntimeRecord,
+    conn: RuntimeConnection,
+) -> None:
+    rid = runtime.resource_name.split("/")[-1]
+    root = Path(get_settings().mock_root_dir) / rid
+    cwd = root / "content"
+    cwd.mkdir(parents=True, exist_ok=True)
+
+    master_fd, slave_fd = pty.openpty()
+    env = os.environ.copy()
+    env.update(
+        {
+            "TERM": "xterm-256color",
+            "COLAB_MOCK_ROOT": str(root),
+            "COLAB_RUNTIME_ID": runtime.id,
+            "COLAB_ACCELERATOR": runtime.accelerator or "CPU",
+            "PS1": f"\\[\x1b[36m\\]colab@{runtime.display_name or rid}\\[\x1b[0m\\]:\\[\x1b[34m\\]\\w\\[\x1b[0m\\]$ ",
+        }
+    )
+
+    shell_bin = "/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh"
+    proc = await asyncio.create_subprocess_exec(
+        shell_bin,
+        "--norc",
+        "--noprofile",
+        cwd=str(cwd),
+        env=env,
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        start_new_session=True,
+    )
+    os.close(slave_fd)
+
+    banner = (
+        f"\x1b[36mConnected to Colab Sandbox PTY\x1b[0m "
+        f"({runtime.display_name} · {runtime.accelerator or 'CPU'} · {runtime.resource_name})\r\n"
+    )
+    await websocket.send_json({"type": "output", "data": banner})
+
+    loop = asyncio.get_running_loop()
+    read_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+    def _on_readable() -> None:
+        try:
+            chunk = os.read(master_fd, 4096)
+            if chunk:
+                read_queue.put_nowait(chunk)
+            else:
+                read_queue.put_nowait(None)
+        except OSError:
+            read_queue.put_nowait(None)
+
+    loop.add_reader(master_fd, _on_readable)
+
+    async def _pump_pty_to_ws() -> None:
+        while True:
+            chunk = await read_queue.get()
+            if chunk is None:
+                break
+            await websocket.send_json({"type": "output", "data": chunk.decode("utf-8", errors="replace")})
+
+    pump_task = asyncio.create_task(_pump_pty_to_ws())
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            if mtype == "input":
+                data = str(msg.get("data", ""))
+                os.write(master_fd, data.encode("utf-8"))
+            elif mtype == "resize":
+                cols = max(20, int(msg.get("cols", 80)))
+                rows = max(5, int(msg.get("rows", 24)))
+                winsize = struct.pack("HHHH", rows, cols, 0, 0)
+                try:
+                    fcntl.ioctl(master_fd, termios.TIOCSWINSZ, winsize)
+                except OSError:
+                    pass
+    except WebSocketDisconnect:
+        pass
+    finally:
+        loop.remove_reader(master_fd)
+        pump_task.cancel()
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+        if proc.returncode is None:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except TimeoutError:
+                proc.kill()
+
+
+async def _bridge_live_colab_tty(websocket: WebSocket, conn: RuntimeConnection) -> None:
+    tty_url = f"{_to_ws_url(conn.proxy_url)}/colab/tty"
+    async with websockets.connect(
+        tty_url,
+        additional_headers={"X-Colab-Runtime-Proxy-Token": conn.proxy_token},
+        open_timeout=10,
+    ) as upstream:
+        await websocket.send_json(
+            {"type": "output", "data": "\x1b[32mConnected to Colab Native TTY (/colab/tty)\x1b[0m\r\n"}
+        )
+
+        async def _upstream_to_client() -> None:
+            async for raw in upstream:
+                if isinstance(raw, bytes):
+                    await websocket.send_json({"type": "output", "data": raw.decode("utf-8", errors="replace")})
+                else:
+                    try:
+                        parsed = json.loads(raw)
+                        if "data" in parsed:
+                            await websocket.send_json({"type": "output", "data": parsed["data"]})
+                            continue
+                    except Exception:
+                        pass
+                    await websocket.send_json({"type": "output", "data": raw})
+
+        task = asyncio.create_task(_upstream_to_client())
+        try:
+            while True:
+                raw = await websocket.receive_text()
+                msg = json.loads(raw)
+                if msg.get("type") == "input":
+                    await upstream.send(json.dumps({"data": str(msg.get("data", ""))}))
+                elif msg.get("type") == "resize":
+                    await upstream.send(
+                        json.dumps({"cols": int(msg.get("cols", 80)), "rows": int(msg.get("rows", 24))})
+                    )
+        except WebSocketDisconnect:
+            pass
+        finally:
+            task.cancel()
+
+
+async def _bridge_jupyter_kernel_shell(websocket: WebSocket, conn: RuntimeConnection) -> None:
+    """Line-buffered shell fallback executing commands via standard Jupyter Kernel execute_python."""
+    jupyter = registry.get_jupyter("live")
+    kernel = await jupyter.create_kernel(conn)
+    kernel_id = kernel["id"]
+    buf = ""
+    await websocket.send_json({"type": "output", "data": "colab-kernel$ "})
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            msg = json.loads(raw)
+            if msg.get("type") != "input":
+                continue
+            data = str(msg.get("data", ""))
+            for ch in data:
+                if ch in ("\r", "\n"):
+                    cmd = buf.strip()
+                    buf = ""
+                    await websocket.send_json({"type": "output", "data": "\r\n"})
+                    if cmd:
+                        py_code = (
+                            "import subprocess, sys\n"
+                            f"r = subprocess.run({cmd!r}, shell=True, cwd='/content', capture_output=True, text=True)\n"
+                            "sys.stdout.write(r.stdout)\n"
+                            "sys.stderr.write(r.stderr)\n"
+                        )
+                        res = await jupyter.execute_python(conn, py_code, kernel_id=kernel_id, timeout_seconds=120.0)
+                        out = (res.stdout + res.stderr).replace("\n", "\r\n")
+                        if out:
+                            await websocket.send_json({"type": "output", "data": out})
+                    await websocket.send_json({"type": "output", "data": "colab-kernel$ "})
+                elif ch == "\x7f":
+                    if buf:
+                        buf = buf[:-1]
+                        await websocket.send_json({"type": "output", "data": "\b \b"})
+                else:
+                    buf += ch
+                    await websocket.send_json({"type": "output", "data": ch})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        try:
+            await jupyter.delete_kernel(conn, kernel_id)
+        except Exception:
+            pass

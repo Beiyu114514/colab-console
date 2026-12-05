@@ -1,0 +1,297 @@
+from datetime import datetime
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field
+
+
+class SystemStatusOut(BaseModel):
+    mode: Literal["mock", "live"]
+    has_google_oauth_config: bool
+    authenticated: bool
+    account_email: Optional[str] = None
+    subscription_tier: str = "SUBSCRIPTION_TIER_FREE"
+    colab_api_base_url: str
+    monitor_interval_seconds: int
+    token_refresh_lead_seconds: int
+
+
+class RuntimeSpecOut(BaseModel):
+    variant: str
+    accelerator: str
+    shape: str
+    eligible: bool
+    vram_gb: Optional[int] = None
+    ram_gb: Optional[int] = None
+    label: str
+
+
+class RuntimeCreateIn(BaseModel):
+    display_name: str = ""
+    variant: str = "VARIANT_GPU"
+    accelerator: str = "T4"
+    shape: str = "SHAPE_STANDARD"
+    runtime_id: Optional[str] = None
+
+
+class LatestMetricOut(BaseModel):
+    ts: datetime
+    gpu_name: str
+    gpu_util_pct: float
+    gpu_mem_used_mb: float
+    gpu_mem_total_mb: float
+    gpu_temp_c: float
+    cpu_pct: float
+    ram_used_mb: float
+    ram_total_mb: float
+    disk_used_gb: float
+    disk_total_gb: float
+    active_kernels: int
+
+
+class RuntimeOut(BaseModel):
+    id: str
+    resource_name: str
+    display_name: str
+    provider_mode: str
+    variant: str
+    accelerator: str
+    shape: str
+    runtime_version: str
+    status: str
+    token_expire_at: Optional[datetime] = None
+    token_ttl_seconds: Optional[int] = None
+    last_error: str
+    last_seen_at: Optional[datetime] = None
+    created_at: datetime
+    latest_metric: Optional[LatestMetricOut] = None
+    active_deployments: int = 0
+
+
+class ProjectCreateIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    slug: Optional[str] = None
+    description: str = ""
+    kind: Literal["JOB", "SERVICE"] = "JOB"
+    source_type: Literal["GIT", "UPLOAD", "INLINE"] = "INLINE"
+    repo_url: str = ""
+    branch: str = "main"
+    inline_script: str = ""
+    install_cmd: str = ""
+    start_cmd: str = Field(min_length=1)
+    preferred_variant: str = "VARIANT_GPU"
+    preferred_accelerator: str = "T4"
+    preferred_shape: str = "SHAPE_STANDARD"
+    exclusive_runtime: bool = False
+    min_free_vram_mb: int = 2048
+    health_port: Optional[int] = None
+    health_path: str = "/health"
+    enable_tunnel: bool = False
+    checkpoint_dir: str = ""
+    checkpoint_target_uri: str = ""
+    env_vars: dict[str, str] = Field(default_factory=dict)
+
+
+class ProjectUpdateIn(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    kind: Optional[Literal["JOB", "SERVICE"]] = None
+    source_type: Optional[Literal["GIT", "UPLOAD", "INLINE"]] = None
+    repo_url: Optional[str] = None
+    branch: Optional[str] = None
+    inline_script: Optional[str] = None
+    install_cmd: Optional[str] = None
+    start_cmd: Optional[str] = None
+    preferred_variant: Optional[str] = None
+    preferred_accelerator: Optional[str] = None
+    preferred_shape: Optional[str] = None
+    exclusive_runtime: Optional[bool] = None
+    min_free_vram_mb: Optional[int] = None
+    health_port: Optional[int] = None
+    health_path: Optional[str] = None
+    enable_tunnel: Optional[bool] = None
+    checkpoint_dir: Optional[str] = None
+    checkpoint_target_uri: Optional[str] = None
+    env_vars: Optional[dict[str, str]] = None
+
+
+class ProjectOut(BaseModel):
+    id: str
+    name: str
+    slug: str
+    description: str
+    kind: str
+    source_type: str
+    repo_url: str
+    branch: str
+    inline_script: str
+    install_cmd: str
+    start_cmd: str
+    preferred_variant: str
+    preferred_accelerator: str
+    preferred_shape: str
+    exclusive_runtime: bool
+    min_free_vram_mb: int
+    health_port: Optional[int]
+    health_path: str
+    enable_tunnel: bool
+    checkpoint_dir: str
+    checkpoint_target_uri: str
+    env_keys: list[str]
+    env_masked: dict[str, str]
+    created_at: datetime
+    updated_at: datetime
+    latest_deployment: Optional["DeploymentOut"] = None
+
+
+class DeployRequestIn(BaseModel):
+    runtime_id: Optional[str] = None
+    force_new_runtime: bool = False
+    trigger_reason: str = "manual"
+    restore_checkpoint: bool = False
+
+
+class DeploymentOut(BaseModel):
+    id: str
+    project_id: str
+    project_name: str = ""
+    project_kind: str = "JOB"
+    runtime_id: str
+    runtime_label: str = ""
+    status: str
+    trigger_reason: str
+    pid: Optional[int]
+    workdir: str
+    log_path: str
+    public_url: str
+    health_status: str
+    exit_code: Optional[int]
+    error_message: str
+    checkpoint_synced_at: Optional[datetime]
+    started_at: datetime
+    finished_at: Optional[datetime]
+    updated_at: datetime
+
+
+class KernelOut(BaseModel):
+    id: str
+    name: str
+    execution_state: str
+    last_activity: Optional[str] = None
+    connections: int = 0
+
+
+class FileEntryOut(BaseModel):
+    name: str
+    path: str
+    type: Literal["file", "directory"]
+    size: Optional[int] = None
+    last_modified: Optional[str] = None
+    mimetype: Optional[str] = None
+
+
+class AlertRuleCreateIn(BaseModel):
+    name: str
+    rule_type: Literal["RUNTIME_LOST", "GPU_MEM_HIGH", "JOB_FAILED", "HEALTH_FAILED"]
+    threshold: float = 90.0
+    webhook_url: str = ""
+    enabled: bool = True
+
+
+class AlertRuleOut(BaseModel):
+    id: str
+    name: str
+    rule_type: str
+    threshold: float
+    webhook_url: str
+    enabled: bool
+    last_triggered_at: Optional[datetime]
+    created_at: datetime
+
+
+class AlertEventOut(BaseModel):
+    id: str
+    rule_id: Optional[str]
+    severity: str
+    rule_type: str
+    title: str
+    detail: str
+    runtime_id: Optional[str]
+    deployment_id: Optional[str]
+    delivered: bool
+    created_at: datetime
+
+
+class DashboardSummaryOut(BaseModel):
+    total_runtimes: int
+    ready_runtimes: int
+    total_projects: int
+    running_deployments: int
+    active_alerts_24h: int
+    avg_gpu_util_pct: float
+    total_vram_used_mb: float
+    total_vram_total_mb: float
+
+
+class ModeSwitchIn(BaseModel):
+    mode: Literal["mock", "live"]
+
+
+UserRole = Literal["admin", "operator", "viewer"]
+
+
+class UserOut(BaseModel):
+    id: str
+    username: str
+    display_name: str
+    role: UserRole
+    is_active: bool
+    created_by: str
+    last_login_at: Optional[datetime] = None
+    created_at: datetime
+
+
+class ConsoleAuthStatusOut(BaseModel):
+    setup_required: bool
+    authenticated: bool
+    user: Optional[UserOut] = None
+
+
+class SetupAdminIn(BaseModel):
+    username: str = Field(min_length=3, max_length=64, pattern=r"^[a-zA-Z0-9._-]+$")
+    display_name: str = ""
+    password: str = Field(min_length=8, max_length=128)
+
+
+class LoginIn(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class LoginOut(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_at: datetime
+    user: UserOut
+
+
+class UserCreateIn(BaseModel):
+    username: str = Field(min_length=3, max_length=64, pattern=r"^[a-zA-Z0-9._-]+$")
+    display_name: str = ""
+    password: str = Field(min_length=8, max_length=128)
+    role: UserRole = "operator"
+    is_active: bool = True
+
+
+class UserUpdateIn(BaseModel):
+    display_name: Optional[str] = None
+    role: Optional[UserRole] = None
+    is_active: Optional[bool] = None
+    new_password: Optional[str] = Field(default=None, min_length=8, max_length=128)
+
+
+class ChangePasswordIn(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+ProjectOut.model_rebuild()

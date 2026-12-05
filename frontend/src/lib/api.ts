@@ -1,0 +1,351 @@
+import type {
+  AlertEvent,
+  AlertRule,
+  ConsoleAuthStatus,
+  ConsoleUser,
+  DashboardSummary,
+  DeploymentItem,
+  FileEntry,
+  KernelItem,
+  LoginResponse,
+  MetricSample,
+  ProjectItem,
+  RuntimeItem,
+  RuntimeSpec,
+  SystemStatus,
+  UserRole,
+} from "./types";
+
+export const API_BASE =
+  process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") || "http://localhost:8000";
+
+const TOKEN_STORAGE_KEY = "colab_console_session_token";
+let onUnauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+  onUnauthorizedHandler = fn;
+}
+
+export function getStoredToken(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    return window.sessionStorage.getItem(TOKEN_STORAGE_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setStoredToken(token: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (token) {
+      window.sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
+    } else {
+      window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function appendAuthToken(url: string): string {
+  const tok = getStoredToken();
+  if (!tok) return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}token=${encodeURIComponent(tok)}`;
+}
+
+export function sseUrl(path: string): string {
+  return appendAuthToken(`${API_BASE}${path}`);
+}
+
+export function wsBaseUrl(): string {
+  if (API_BASE.startsWith("https://")) {
+    return "wss://" + API_BASE.slice("https://".length);
+  }
+  if (API_BASE.startsWith("http://")) {
+    return "ws://" + API_BASE.slice("http://".length);
+  }
+  return API_BASE;
+}
+
+export function wsAuthUrl(path: string): string {
+  return appendAuthToken(`${wsBaseUrl()}${path}`);
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getStoredToken();
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    credentials: "include",
+    headers: {
+      ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(init?.headers || {}),
+    },
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    if (res.status === 401 && !path.startsWith("/api/v1/users/auth/")) {
+      setStoredToken(null);
+      onUnauthorizedHandler?.();
+    }
+    let msg = `HTTP ${res.status}`;
+    try {
+      const data = await res.json();
+      msg = data.error || data.detail || msg;
+    } catch {
+      msg = (await res.text()) || msg;
+    }
+    throw new Error(msg);
+  }
+  return (await res.json()) as T;
+}
+
+export const api = {
+  // Console multi-user authentication & RBAC
+  getConsoleAuthStatus: () => request<ConsoleAuthStatus>("/api/v1/users/auth/status"),
+  setupInitialAdmin: async (body: {
+    username: string;
+    display_name: string;
+    password: string;
+  }) => {
+    const res = await request<LoginResponse>("/api/v1/users/auth/setup", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    setStoredToken(res.access_token);
+    return res;
+  },
+  loginConsole: async (body: { username: string; password: string }) => {
+    const res = await request<LoginResponse>("/api/v1/users/auth/login", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    setStoredToken(res.access_token);
+    return res;
+  },
+  logoutConsole: async () => {
+    try {
+      await request<{ status: string }>("/api/v1/users/auth/logout", { method: "POST" });
+    } finally {
+      setStoredToken(null);
+    }
+  },
+  changePassword: async (body: { current_password: string; new_password: string }) => {
+    const res = await request<LoginResponse>("/api/v1/users/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    setStoredToken(res.access_token);
+    return res;
+  },
+  listUsers: () => request<ConsoleUser[]>("/api/v1/users"),
+  createUser: (body: {
+    username: string;
+    display_name: string;
+    password: string;
+    role: UserRole;
+    is_active: boolean;
+  }) =>
+    request<ConsoleUser>("/api/v1/users", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateUser: (
+    userId: string,
+    body: {
+      display_name?: string;
+      role?: UserRole;
+      is_active?: boolean;
+      new_password?: string;
+    }
+  ) =>
+    request<ConsoleUser>(`/api/v1/users/${userId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  deleteUser: (userId: string) =>
+    request<{ status: string }>(`/api/v1/users/${userId}`, { method: "DELETE" }),
+
+  // Auth & system (Colab API)
+  getAuthStatus: () => request<SystemStatus>("/api/v1/auth/status"),
+  switchMode: (mode: "mock" | "live") =>
+    request<SystemStatus>("/api/v1/auth/mode", {
+      method: "POST",
+      body: JSON.stringify({ mode }),
+    }),
+  getGoogleLoginUrl: () => request<{ authorize_url: string }>("/api/v1/auth/google/login"),
+  logout: () => request<{ status: string }>("/api/v1/auth/logout", { method: "POST" }),
+
+  // Dashboard & alerts
+  getDashboardSummary: () => request<DashboardSummary>("/api/v1/dashboard/summary"),
+  listAlertRules: () => request<AlertRule[]>("/api/v1/alerts/rules"),
+  createAlertRule: (body: {
+    name: string;
+    rule_type: AlertRule["rule_type"];
+    threshold: number;
+    webhook_url: string;
+    enabled: boolean;
+  }) =>
+    request<AlertRule>("/api/v1/alerts/rules", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateAlertRule: (
+    ruleId: string,
+    body: { enabled: boolean; threshold?: number; webhook_url?: string }
+  ) =>
+    request<AlertRule>(`/api/v1/alerts/rules/${ruleId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  deleteAlertRule: (ruleId: string) =>
+    request<{ status: string }>(`/api/v1/alerts/rules/${ruleId}`, { method: "DELETE" }),
+  listAlertEvents: (limit = 30) => request<AlertEvent[]>(`/api/v1/alerts/events?limit=${limit}`),
+
+  // Runtimes
+  listSpecs: () => request<RuntimeSpec[]>("/api/v1/specs"),
+  listRuntimes: () => request<RuntimeItem[]>("/api/v1/runtimes"),
+  syncRuntimes: () => request<RuntimeItem[]>("/api/v1/runtimes/sync", { method: "POST" }),
+  createRuntime: (body: {
+    display_name: string;
+    variant: string;
+    accelerator: string;
+    shape: string;
+  }) =>
+    request<RuntimeItem>("/api/v1/runtimes?wait=true", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  deleteRuntime: (runtimeId: string) =>
+    request<{ status: string }>(`/api/v1/runtimes/${runtimeId}`, { method: "DELETE" }),
+  refreshRuntimeToken: (runtimeId: string) =>
+    request<RuntimeItem>(`/api/v1/runtimes/${runtimeId}/refresh-token`, { method: "POST" }),
+  sampleRuntime: (runtimeId: string) =>
+    request<MetricSample | null>(`/api/v1/runtimes/${runtimeId}/sample`, { method: "POST" }),
+  getRuntimeMetrics: (runtimeId: string, minutes = 60) =>
+    request<MetricSample[]>(`/api/v1/runtimes/${runtimeId}/metrics?minutes=${minutes}`),
+  listKernels: (runtimeId: string) =>
+    request<KernelItem[]>(`/api/v1/runtimes/${runtimeId}/kernels`),
+  killKernel: (runtimeId: string, kernelId: string) =>
+    request<{ status: string }>(`/api/v1/runtimes/${runtimeId}/kernels/${kernelId}`, {
+      method: "DELETE",
+    }),
+  executeCode: (runtimeId: string, code: string) =>
+    request<{
+      stdout: string;
+      stderr: string;
+      result: string;
+      error_name: string;
+      error_value: string;
+      exit_code: number;
+    }>(`/api/v1/runtimes/${runtimeId}/execute`, {
+      method: "POST",
+      body: JSON.stringify({ code }),
+    }),
+
+  // Projects & deployments
+  listProjects: () => request<ProjectItem[]>("/api/v1/projects"),
+  getProject: (id: string) => request<ProjectItem>(`/api/v1/projects/${id}`),
+  createProject: (body: Record<string, unknown>) =>
+    request<ProjectItem>("/api/v1/projects", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateProject: (id: string, body: Record<string, unknown>) =>
+    request<ProjectItem>(`/api/v1/projects/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  deleteProject: (id: string) =>
+    request<{ status: string }>(`/api/v1/projects/${id}`, { method: "DELETE" }),
+  deployProject: (
+    id: string,
+    body: {
+      runtime_id?: string | null;
+      force_new_runtime?: boolean;
+      restore_checkpoint?: boolean;
+      trigger_reason?: string;
+    } = {}
+  ) =>
+    request<DeploymentItem>(`/api/v1/projects/${id}/deploy`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  listDeployments: (params?: { project_id?: string; runtime_id?: string; limit?: number }) => {
+    const q = new URLSearchParams();
+    if (params?.project_id) q.set("project_id", params.project_id);
+    if (params?.runtime_id) q.set("runtime_id", params.runtime_id);
+    if (params?.limit) q.set("limit", String(params.limit));
+    const qs = q.toString();
+    return request<DeploymentItem[]>(`/api/v1/deployments${qs ? `?${qs}` : ""}`);
+  },
+  getDeployment: (id: string) => request<DeploymentItem>(`/api/v1/deployments/${id}`),
+  stopDeployment: (id: string) =>
+    request<DeploymentItem>(`/api/v1/deployments/${id}/stop`, { method: "POST" }),
+  redeployDeployment: (id: string, forceNew = true, restoreCkpt = true) =>
+    request<DeploymentItem>(
+      `/api/v1/deployments/${id}/redeploy?force_new_runtime=${forceNew}&restore_checkpoint=${restoreCkpt}`,
+      { method: "POST" }
+    ),
+  syncCheckpoint: (id: string) =>
+    request<{ message: string; target: string }>(`/api/v1/deployments/${id}/checkpoint`, {
+      method: "POST",
+    }),
+  getDeploymentLogs: (id: string, offset = 0) =>
+    request<{ deployment_id: string; content: string; next_offset: number; status: string }>(
+      `/api/v1/deployments/${id}/logs?offset=${offset}`
+    ),
+
+  // Files
+  listFiles: (runtimeId: string, path = "content") =>
+    request<FileEntry[]>(
+      `/api/v1/runtimes/${runtimeId}/files?path=${encodeURIComponent(path)}`
+    ),
+  mkdir: (runtimeId: string, path: string) =>
+    request<{ status: string }>(`/api/v1/runtimes/${runtimeId}/files/mkdir`, {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
+  uploadFile: (runtimeId: string, directory: string, file: File) => {
+    const fd = new FormData();
+    fd.append("directory", directory);
+    fd.append("file", file);
+    return request<{ status: string; path: string; size: number }>(
+      `/api/v1/runtimes/${runtimeId}/files/upload`,
+      { method: "POST", body: fd }
+    );
+  },
+  deleteFile: (runtimeId: string, path: string) =>
+    request<{ status: string }>(
+      `/api/v1/runtimes/${runtimeId}/files?path=${encodeURIComponent(path)}`,
+      { method: "DELETE" }
+    ),
+  downloadUrl: (runtimeId: string, path: string) =>
+    appendAuthToken(
+      `${API_BASE}/api/v1/runtimes/${runtimeId}/files/download?path=${encodeURIComponent(path)}`
+    ),
+};
+
+export function formatBytes(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined) return "—";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+}
+
+export function formatTtl(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined) return "—";
+  if (seconds <= 0) return "已过期";
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  return `${m}m ${s}s`;
+}
+
+export function formatTier(tier: string): string {
+  if (tier.includes("PRO_PLUS")) return "Colab Pro+";
+  if (tier.includes("PRO")) return "Colab Pro";
+  return "Colab Free";
+}

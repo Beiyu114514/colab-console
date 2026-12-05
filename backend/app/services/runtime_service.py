@@ -1,0 +1,455 @@
+import asyncio
+from datetime import datetime, timezone
+import re
+from typing import Optional
+import uuid
+
+from sqlmodel import Session, select
+
+from app.core.crypto import get_vault
+from app.core.db import get_engine
+from app.core.events import event_bus
+from app.models.entities import AlertRule, Deployment, MetricSample, Project, RuntimeRecord, utcnow
+from app.models.schemas import LatestMetricOut, RuntimeCreateIn, RuntimeOut
+from app.providers.base import ColabAPIError
+from app.providers.registry import registry
+from app.services.auth_service import ensure_mock_account, get_valid_access_token
+from app.services.monitor import sample_runtime
+from app.services.token_refresher import compute_ttl_seconds, parse_iso_dt
+
+
+def slugify(name: str) -> str:
+    s = re.sub(r"[^a-zA-Z0-9]+", "-", name.strip().lower()).strip("-")
+    return s or f"proj-{uuid.uuid4().hex[:6]}"
+
+
+def runtime_to_out(session: Session, rt: RuntimeRecord) -> RuntimeOut:
+    latest = session.exec(
+        select(MetricSample)
+        .where(MetricSample.runtime_id == rt.id)
+        .order_by(MetricSample.ts.desc())
+    ).first()
+    active_deps = session.exec(
+        select(Deployment).where(
+            Deployment.runtime_id == rt.id,
+            Deployment.status.in_(["PENDING", "SYNCING", "BUILDING", "RUNNING"]),  # type: ignore[attr-defined]
+        )
+    ).all()
+
+    latest_out = None
+    if latest:
+        latest_out = LatestMetricOut(
+            ts=latest.ts,
+            gpu_name=latest.gpu_name,
+            gpu_util_pct=latest.gpu_util_pct,
+            gpu_mem_used_mb=latest.gpu_mem_used_mb,
+            gpu_mem_total_mb=latest.gpu_mem_total_mb,
+            gpu_temp_c=latest.gpu_temp_c,
+            cpu_pct=latest.cpu_pct,
+            ram_used_mb=latest.ram_used_mb,
+            ram_total_mb=latest.ram_total_mb,
+            disk_used_gb=latest.disk_used_gb,
+            disk_total_gb=latest.disk_total_gb,
+            active_kernels=latest.active_kernels,
+        )
+
+    return RuntimeOut(
+        id=rt.id,
+        resource_name=rt.resource_name,
+        display_name=rt.display_name or rt.resource_name,
+        provider_mode=rt.provider_mode,
+        variant=rt.variant,
+        accelerator=rt.accelerator,
+        shape=rt.shape,
+        runtime_version=rt.runtime_version,
+        status=rt.status,
+        token_expire_at=rt.token_expire_at,
+        token_ttl_seconds=compute_ttl_seconds(rt.token_expire_at),
+        last_error=rt.last_error,
+        last_seen_at=rt.last_seen_at,
+        created_at=rt.created_at,
+        latest_metric=latest_out,
+        active_deployments=len(active_deps),
+    )
+
+
+async def sync_runtimes_from_provider(session: Session) -> list[RuntimeRecord]:
+    mode = registry.mode
+    control = registry.get_control(mode)
+    vault = get_vault()
+
+    # In mock mode, rehydrate any existing READY DB runtimes into mock provider memory
+    if mode == "mock":
+        existing = session.exec(
+            select(RuntimeRecord).where(
+                RuntimeRecord.provider_mode == "mock",
+                RuntimeRecord.status != "DELETED",
+            )
+        ).all()
+        for rt in existing:
+            registry.mock_control.register_existing_runtime(
+                rt.resource_name, rt.variant, rt.accelerator, rt.shape
+            )
+
+    try:
+        access_token = await get_valid_access_token(session, mode)
+        remote_list = await control.list_runtimes(access_token)
+    except ColabAPIError:
+        return list(
+            session.exec(
+                select(RuntimeRecord)
+                .where(RuntimeRecord.provider_mode == mode, RuntimeRecord.status != "DELETED")
+                .order_by(RuntimeRecord.created_at.desc())
+            ).all()
+        )
+
+    seen_names: set[str] = set()
+    for item in remote_list:
+        rname = item.get("name", "")
+        if not rname:
+            continue
+        seen_names.add(rname)
+        spec = item.get("runtimeSpec") or {}
+        conn = item.get("connectionInfo") or {}
+        rt = session.exec(select(RuntimeRecord).where(RuntimeRecord.resource_name == rname)).first()
+        if rt is None:
+            rt = RuntimeRecord(
+                resource_name=rname,
+                display_name=f"{spec.get('accelerator') or 'CPU'}-{rname.split('/')[-1][:6]}",
+                provider_mode=mode,
+                variant=spec.get("variant", "VARIANT_CPU"),
+                accelerator=spec.get("accelerator", ""),
+                shape=spec.get("shape", "SHAPE_STANDARD"),
+                runtime_version=item.get("version", ""),
+                status="READY",
+            )
+        if conn.get("url"):
+            rt.enc_proxy_url = vault.encrypt_str(conn["url"])
+        if conn.get("token"):
+            rt.enc_proxy_token = vault.encrypt_str(conn["token"])
+        exp = parse_iso_dt(conn.get("expireTime"))
+        if exp:
+            rt.token_expire_at = exp
+        rt.status = "READY"
+        rt.last_seen_at = utcnow()
+        rt.updated_at = utcnow()
+        session.add(rt)
+
+    # Mark locally tracked READY runtimes not present remotely as UNREACHABLE (only in live mode)
+    if mode == "live":
+        local_ready = session.exec(
+            select(RuntimeRecord).where(
+                RuntimeRecord.provider_mode == "live",
+                RuntimeRecord.status == "READY",
+            )
+        ).all()
+        for rt in local_ready:
+            if rt.resource_name not in seen_names:
+                rt.status = "UNREACHABLE"
+                rt.last_error = "No longer returned by Colab list_runtimes"
+                rt.updated_at = utcnow()
+                session.add(rt)
+
+    session.commit()
+    return list(
+        session.exec(
+            select(RuntimeRecord)
+            .where(RuntimeRecord.provider_mode == mode, RuntimeRecord.status != "DELETED")
+            .order_by(RuntimeRecord.created_at.desc())
+        ).all()
+    )
+
+
+async def create_runtime_and_wait(
+    session: Session,
+    req: RuntimeCreateIn,
+    wait_ready: bool = True,
+) -> RuntimeRecord:
+    mode = registry.mode
+    control = registry.get_control(mode)
+    access_token = await get_valid_access_token(session, mode)
+    vault = get_vault()
+
+    op = await control.create_runtime(
+        access_token=access_token,
+        variant=req.variant,
+        accelerator=req.accelerator if req.variant != "VARIANT_CPU" else "",
+        shape=req.shape,
+        runtime_id=req.runtime_id,
+        request_id=str(uuid.uuid4()),
+    )
+    op_name = op.get("name", "")
+    provisional_name = (
+        (op.get("metadata") or {}).get("runtime")
+        or (op.get("response") or {}).get("name")
+        or f"runtimes/pending-{uuid.uuid4().hex[:8]}"
+    )
+
+    label = req.display_name.strip() or f"{req.accelerator or 'CPU'}-{provisional_name.split('/')[-1][:6]}"
+    rt = RuntimeRecord(
+        resource_name=provisional_name,
+        display_name=label,
+        provider_mode=mode,
+        variant=req.variant,
+        accelerator=req.accelerator if req.variant != "VARIANT_CPU" else "",
+        shape=req.shape,
+        status="PROVISIONING",
+        operation_name=op_name,
+    )
+    session.add(rt)
+    session.commit()
+    session.refresh(rt)
+
+    await event_bus.publish_global(
+        "runtime_updated",
+        {"runtime_id": rt.id, "status": rt.status, "display_name": rt.display_name},
+    )
+
+    if wait_ready:
+        rt = await _finalize_runtime_operation(rt.id, op_name, mode)
+    else:
+        asyncio.create_task(_finalize_runtime_operation(rt.id, op_name, mode))
+    return rt
+
+
+async def _finalize_runtime_operation(runtime_id: str, op_name: str, mode: str) -> RuntimeRecord:
+    control = registry.get_control(mode)
+    vault = get_vault()
+
+    with Session(get_engine()) as session:
+        rt = session.get(RuntimeRecord, runtime_id)
+        if rt is None:
+            raise ColabAPIError("Runtime record disappeared", status_code=404)
+        try:
+            access_token = await get_valid_access_token(session, mode)
+            op = await control.wait_operation(access_token, op_name, timeout="60s")
+            for _ in range(15):
+                if op.get("done"):
+                    break
+                await asyncio.sleep(2.0)
+                op = await control.get_operation(access_token, op_name)
+
+            if op.get("error"):
+                err = op["error"]
+                rt.status = "UNREACHABLE"
+                rt.last_error = f"{err.get('message', 'Provisioning failed')} (code={err.get('code')})"
+                rt.updated_at = utcnow()
+                session.add(rt)
+                session.commit()
+                await event_bus.publish_global(
+                    "runtime_updated",
+                    {"runtime_id": rt.id, "status": rt.status, "error": rt.last_error},
+                )
+                return rt
+
+            resp_rt = op.get("response") or {}
+            if resp_rt.get("name"):
+                rt.resource_name = resp_rt["name"]
+            if resp_rt.get("version"):
+                rt.runtime_version = resp_rt["version"]
+            conn = resp_rt.get("connectionInfo") or {}
+            if not conn.get("token"):
+                # Fetch explicitly if operation response omits connectionInfo
+                resp_rt = await control.get_runtime(access_token, rt.resource_name)
+                conn = resp_rt.get("connectionInfo") or {}
+
+            rt.enc_proxy_url = vault.encrypt_str(conn.get("url", ""))
+            rt.enc_proxy_token = vault.encrypt_str(conn.get("token", ""))
+            rt.token_expire_at = parse_iso_dt(conn.get("expireTime"))
+            rt.status = "READY"
+            rt.last_error = ""
+            rt.last_seen_at = utcnow()
+            rt.updated_at = utcnow()
+            session.add(rt)
+            session.commit()
+            session.refresh(rt)
+
+            await event_bus.publish_global(
+                "runtime_updated",
+                {"runtime_id": rt.id, "status": rt.status, "resource_name": rt.resource_name},
+            )
+            # Immediate initial telemetry sample
+            try:
+                await sample_runtime(session, rt)
+            except Exception:
+                pass
+            return rt
+        except Exception as exc:
+            rt.status = "UNREACHABLE"
+            rt.last_error = str(exc)
+            rt.updated_at = utcnow()
+            session.add(rt)
+            session.commit()
+            await event_bus.publish_global(
+                "runtime_updated",
+                {"runtime_id": rt.id, "status": rt.status, "error": rt.last_error},
+            )
+            return rt
+
+
+async def delete_runtime_record(session: Session, runtime_id: str) -> None:
+    rt = session.get(RuntimeRecord, runtime_id)
+    if rt is None:
+        raise ColabAPIError("Runtime not found", status_code=404)
+
+    control = registry.get_control(rt.provider_mode)
+    try:
+        access_token = await get_valid_access_token(session, rt.provider_mode)
+        await control.delete_runtime(access_token, rt.resource_name, allow_missing=True)
+    except Exception:
+        pass
+
+    deps = session.exec(
+        select(Deployment).where(
+            Deployment.runtime_id == rt.id,
+            Deployment.status.in_(["PENDING", "SYNCING", "BUILDING", "RUNNING"]),  # type: ignore[attr-defined]
+        )
+    ).all()
+    for dep in deps:
+        dep.status = "STOPPED"
+        dep.finished_at = utcnow()
+        dep.updated_at = utcnow()
+        session.add(dep)
+
+    rt.status = "DELETED"
+    rt.updated_at = utcnow()
+    session.add(rt)
+    session.commit()
+
+    await event_bus.publish_global("runtime_deleted", {"runtime_id": rt.id})
+
+
+async def seed_demo_data_if_empty() -> None:
+    """Seeds an out-of-the-box sandbox runtime, two starter projects, and alert rules in mock mode."""
+    if registry.mode != "mock":
+        return
+
+    with Session(get_engine()) as session:
+        ensure_mock_account(session)
+
+        # Default alert rules
+        if not session.exec(select(AlertRule)).first():
+            session.add(
+                AlertRule(
+                    name="运行时被回收 / 404 失联告警",
+                    rule_type="RUNTIME_LOST",
+                    threshold=1.0,
+                    enabled=True,
+                )
+            )
+            session.add(
+                AlertRule(
+                    name="GPU 显存高水位预警 (>90%)",
+                    rule_type="GPU_MEM_HIGH",
+                    threshold=90.0,
+                    enabled=True,
+                )
+            )
+            session.add(
+                AlertRule(
+                    name="训练/部署任务异常退出告警",
+                    rule_type="JOB_FAILED",
+                    threshold=1.0,
+                    enabled=True,
+                )
+            )
+            session.commit()
+
+        # Default starter projects (1 training JOB + 1 inference SERVICE)
+        if not session.exec(select(Project)).first():
+            vault = get_vault()
+            p_train = Project(
+                name="Qwen LoRA 微调实验",
+                slug="qwen-lora-finetune",
+                description="模拟多 Epoch 模型微调任务，周期输出 loss/step 日志并写出 checkpoint 文件。",
+                kind="JOB",
+                source_type="INLINE",
+                inline_script=(
+                    "import os, time, json\n"
+                    "os.makedirs('checkpoints', exist_ok=True)\n"
+                    "print('[TRAIN] Initializing Qwen-LoRA trainer on', os.environ.get('COLAB_ACCELERATOR', 'GPU'), flush=True)\n"
+                    "for step in range(1, 21):\n"
+                    "    loss = round(2.4 / (1 + step * 0.28), 4)\n"
+                    "    print(f'[TRAIN] epoch={(step-1)//5 + 1}/4 step={step}/20 loss={loss} lr=2e-4', flush=True)\n"
+                    "    if step % 5 == 0:\n"
+                    "        ckpt = f'checkpoints/step_{step}.json'\n"
+                    "        with open(ckpt, 'w') as f:\n"
+                    "            json.dump({'step': step, 'loss': loss, 'ts': time.time()}, f)\n"
+                    "        print(f'[CKPT] Saved checkpoint -> {ckpt}', flush=True)\n"
+                    "    time.sleep(1.5)\n"
+                    "print('[TRAIN] Fine-tuning completed successfully!', flush=True)\n"
+                ),
+                install_cmd="python3 --version",
+                start_cmd="python3 -u main.py",
+                preferred_variant="VARIANT_GPU",
+                preferred_accelerator="T4",
+                preferred_shape="SHAPE_STANDARD",
+                min_free_vram_mb=4096,
+                checkpoint_dir="checkpoints",
+                checkpoint_target_uri="/content/drive/MyDrive/colab-checkpoints/qwen-lora",
+                enc_env_json=vault.encrypt_json({"WANDB_MODE": "offline", "EPOCHS": "4"}),
+            )
+            p_srv = Project(
+                name="轻量推理 API 服务",
+                slug="mini-inference-api",
+                description="启动内置 HTTP 推理服务并暴露 /health 与 /predict 端点，展示 Service 健康探活与公网隧道回填。",
+                kind="SERVICE",
+                source_type="INLINE",
+                inline_script=(
+                    "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+                    "import json, os, time\n"
+                    "PORT = int(os.environ.get('PORT', '18080'))\n"
+                    "class Handler(BaseHTTPRequestHandler):\n"
+                    "    def do_GET(self):\n"
+                    "        if self.path == '/health':\n"
+                    "            body = json.dumps({'status': 'ok', 'uptime': round(time.time(), 1)}).encode()\n"
+                    "            self.send_response(200)\n"
+                    "            self.send_header('Content-Type', 'application/json')\n"
+                    "            self.end_headers()\n"
+                    "            self.wfile.write(body)\n"
+                    "        else:\n"
+                    "            body = json.dumps({'service': 'mini-inference-api', 'model': 'demo-v1', 'device': os.environ.get('COLAB_ACCELERATOR', 'T4')}).encode()\n"
+                    "            self.send_response(200)\n"
+                    "            self.send_header('Content-Type', 'application/json')\n"
+                    "            self.end_headers()\n"
+                    "            self.wfile.write(body)\n"
+                    "    def log_message(self, fmt, *args):\n"
+                    "        print('[HTTP]', fmt % args, flush=True)\n"
+                    "print(f'[SERVICE] Inference server listening on 0.0.0.0:{PORT}', flush=True)\n"
+                    "HTTPServer(('0.0.0.0', PORT), Handler).serve_forever()\n"
+                ),
+                install_cmd="",
+                start_cmd="python3 -u main.py",
+                preferred_variant="VARIANT_GPU",
+                preferred_accelerator="T4",
+                preferred_shape="SHAPE_STANDARD",
+                min_free_vram_mb=2048,
+                health_port=18080,
+                health_path="/health",
+                enable_tunnel=True,
+                enc_env_json=vault.encrypt_json({"PORT": "18080", "MODEL_ID": "demo-instruct-7b"}),
+            )
+            session.add(p_train)
+            session.add(p_srv)
+            session.commit()
+
+        # Ensure at least one mock runtime is present on fresh boot
+        existing_rt = session.exec(
+            select(RuntimeRecord).where(
+                RuntimeRecord.provider_mode == "mock",
+                RuntimeRecord.status != "DELETED",
+            )
+        ).first()
+        if existing_rt is None:
+            await create_runtime_and_wait(
+                session,
+                RuntimeCreateIn(
+                    display_name="gpu-t4-sandbox-01",
+                    variant="VARIANT_GPU",
+                    accelerator="T4",
+                    shape="SHAPE_STANDARD",
+                ),
+                wait_ready=True,
+            )
+        else:
+            await sync_runtimes_from_provider(session)
