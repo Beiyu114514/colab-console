@@ -28,7 +28,7 @@ const ROLE_DESC: { role: UserRole; label: string; scope: string; badge: string }
 ];
 
 export default function UsersPage() {
-  const { user: currentUser, hasRole } = useAuth();
+  const { user: currentUser, hasRole, refreshAuth } = useAuth();
   const [users, setUsers] = useState<ConsoleUser[]>([]);
   const [showCreate, setShowCreate] = useState(false);
   const [resetTarget, setResetTarget] = useState<ConsoleUser | null>(null);
@@ -198,6 +198,9 @@ export default function UsersPage() {
                           try {
                             await api.updateUser(u.id, { role: e.target.value as UserRole });
                             setNotice(`已更新 ${u.username} 角色为 ${e.target.value}`);
+                            if (isSelf) {
+                              await refreshAuth();
+                            }
                             await load();
                           } catch (err) {
                             setError(err instanceof Error ? err.message : "修改角色失败");

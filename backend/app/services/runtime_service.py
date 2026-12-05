@@ -4,11 +4,12 @@ import re
 from typing import Optional
 import uuid
 
+from sqlalchemy import func
 from sqlmodel import Session, select
 
 from app.core.crypto import get_vault
 from app.core.db import get_engine
-from app.core.events import event_bus
+from app.core.events import event_bus, spawn_background_task
 from app.models.entities import AlertRule, Deployment, MetricSample, Project, RuntimeRecord, utcnow
 from app.models.schemas import LatestMetricOut, RuntimeCreateIn, RuntimeOut
 from app.providers.base import ColabAPIError
@@ -19,41 +20,53 @@ from app.services.monitor import sample_runtime
 from app.services.token_refresher import compute_ttl_seconds, mark_runtime_deployments_lost, parse_iso_dt
 
 
+_RUNTIME_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$")
+
+
+def validate_runtime_id(runtime_id: Optional[str]) -> Optional[str]:
+    if runtime_id is None:
+        return None
+    clean = runtime_id.strip()
+    if not clean:
+        return None
+    if ".." in clean or not _RUNTIME_ID_RE.match(clean):
+        raise ColabAPIError(
+            "Invalid runtime_id: must be 1-63 chars starting with alphanumeric [a-zA-Z0-9._-] without '..'.",
+            status_code=400,
+            reason="INVALID_RUNTIME_ID",
+        )
+    return clean
+
+
 def slugify(name: str) -> str:
     s = re.sub(r"[^a-zA-Z0-9]+", "-", name.strip().lower()).strip("-")
     return s or f"proj-{uuid.uuid4().hex[:6]}"
 
 
-def runtime_to_out(session: Session, rt: RuntimeRecord) -> RuntimeOut:
-    latest = session.exec(
-        select(MetricSample)
-        .where(MetricSample.runtime_id == rt.id)
-        .order_by(MetricSample.ts.desc())
-    ).first()
-    active_deps = session.exec(
-        select(Deployment).where(
-            Deployment.runtime_id == rt.id,
-            Deployment.status.in_(["PENDING", "SYNCING", "BUILDING", "RUNNING"]),  # type: ignore[attr-defined]
-        )
-    ).all()
+def _metric_to_out(latest: Optional[MetricSample]) -> Optional[LatestMetricOut]:
+    if not latest:
+        return None
+    return LatestMetricOut(
+        ts=latest.ts,
+        gpu_name=latest.gpu_name,
+        gpu_util_pct=latest.gpu_util_pct,
+        gpu_mem_used_mb=latest.gpu_mem_used_mb,
+        gpu_mem_total_mb=latest.gpu_mem_total_mb,
+        gpu_temp_c=latest.gpu_temp_c,
+        cpu_pct=latest.cpu_pct,
+        ram_used_mb=latest.ram_used_mb,
+        ram_total_mb=latest.ram_total_mb,
+        disk_used_gb=latest.disk_used_gb,
+        disk_total_gb=latest.disk_total_gb,
+        active_kernels=latest.active_kernels,
+    )
 
-    latest_out = None
-    if latest:
-        latest_out = LatestMetricOut(
-            ts=latest.ts,
-            gpu_name=latest.gpu_name,
-            gpu_util_pct=latest.gpu_util_pct,
-            gpu_mem_used_mb=latest.gpu_mem_used_mb,
-            gpu_mem_total_mb=latest.gpu_mem_total_mb,
-            gpu_temp_c=latest.gpu_temp_c,
-            cpu_pct=latest.cpu_pct,
-            ram_used_mb=latest.ram_used_mb,
-            ram_total_mb=latest.ram_total_mb,
-            disk_used_gb=latest.disk_used_gb,
-            disk_total_gb=latest.disk_total_gb,
-            active_kernels=latest.active_kernels,
-        )
 
+def _build_runtime_out(
+    rt: RuntimeRecord,
+    latest: Optional[MetricSample],
+    active_deployments: int,
+) -> RuntimeOut:
     return RuntimeOut(
         id=rt.id,
         resource_name=rt.resource_name,
@@ -69,9 +82,60 @@ def runtime_to_out(session: Session, rt: RuntimeRecord) -> RuntimeOut:
         last_error=rt.last_error,
         last_seen_at=rt.last_seen_at,
         created_at=rt.created_at,
-        latest_metric=latest_out,
-        active_deployments=len(active_deps),
+        latest_metric=_metric_to_out(latest),
+        active_deployments=active_deployments,
     )
+
+
+def runtime_to_out(session: Session, rt: RuntimeRecord) -> RuntimeOut:
+    latest = session.exec(
+        select(MetricSample)
+        .where(MetricSample.runtime_id == rt.id)
+        .order_by(MetricSample.ts.desc(), MetricSample.id.desc())
+    ).first()
+    active_count = session.exec(
+        select(func.count(Deployment.id)).where(
+            Deployment.runtime_id == rt.id,
+            Deployment.status.in_(["PENDING", "SYNCING", "BUILDING", "RUNNING"]),  # type: ignore[attr-defined]
+        )
+    ).one()
+    return _build_runtime_out(rt, latest, int(active_count or 0))
+
+
+def runtimes_to_out(session: Session, runtimes: list[RuntimeRecord]) -> list[RuntimeOut]:
+    """Batch-serializes runtimes using 2 aggregate queries instead of 2N N+1 queries."""
+    if not runtimes:
+        return []
+    rt_ids = [rt.id for rt in runtimes]
+
+    latest_subq = (
+        select(
+            MetricSample.runtime_id,
+            func.max(MetricSample.id).label("max_id"),
+        )
+        .where(MetricSample.runtime_id.in_(rt_ids))  # type: ignore[attr-defined]
+        .group_by(MetricSample.runtime_id)
+        .subquery()
+    )
+    latest_rows = session.exec(
+        select(MetricSample).join(latest_subq, MetricSample.id == latest_subq.c.max_id)
+    ).all()
+    latest_by_rt = {m.runtime_id: m for m in latest_rows}
+
+    dep_counts_rows = session.exec(
+        select(Deployment.runtime_id, func.count(Deployment.id))
+        .where(
+            Deployment.runtime_id.in_(rt_ids),  # type: ignore[attr-defined]
+            Deployment.status.in_(["PENDING", "SYNCING", "BUILDING", "RUNNING"]),  # type: ignore[attr-defined]
+        )
+        .group_by(Deployment.runtime_id)
+    ).all()
+    dep_counts = {str(rid): int(cnt) for rid, cnt in dep_counts_rows}
+
+    return [
+        _build_runtime_out(rt, latest_by_rt.get(rt.id), dep_counts.get(rt.id, 0))
+        for rt in runtimes
+    ]
 
 
 async def sync_runtimes_from_provider(session: Session) -> list[RuntimeRecord]:
@@ -180,15 +244,26 @@ async def create_runtime_and_wait(
 ) -> RuntimeRecord:
     mode = registry.mode
     control = registry.get_control(mode)
+    clean_runtime_id = validate_runtime_id(req.runtime_id)
+    if clean_runtime_id:
+        candidate_resource = f"runtimes/{clean_runtime_id}"
+        existing = session.exec(
+            select(RuntimeRecord).where(RuntimeRecord.resource_name == candidate_resource)
+        ).first()
+        if existing is not None:
+            raise ColabAPIError(
+                f"Runtime '{candidate_resource}' already exists.",
+                status_code=409,
+                reason="RUNTIME_ALREADY_EXISTS",
+            )
     access_token = await get_valid_access_token(session, mode)
-    vault = get_vault()
 
     op = await control.create_runtime(
         access_token=access_token,
         variant=req.variant,
         accelerator=req.accelerator if req.variant != "VARIANT_CPU" else "",
         shape=req.shape,
-        runtime_id=req.runtime_id,
+        runtime_id=clean_runtime_id,
         request_id=str(uuid.uuid4()),
     )
     op_name = op.get("name", "")
@@ -221,7 +296,10 @@ async def create_runtime_and_wait(
     if wait_ready:
         rt = await _finalize_runtime_operation(rt.id, op_name, mode)
     else:
-        asyncio.create_task(_finalize_runtime_operation(rt.id, op_name, mode))
+        spawn_background_task(
+            _finalize_runtime_operation(rt.id, op_name, mode),
+            name=f"finalize-runtime-{rt.id}",
+        )
     return rt
 
 
@@ -331,24 +409,31 @@ async def delete_runtime_record(session: Session, runtime_id: str) -> None:
     if rt is None:
         raise ColabAPIError("Runtime not found", status_code=404)
 
-    control = registry.get_control(rt.provider_mode)
-    try:
-        access_token = await get_valid_access_token(session, rt.provider_mode)
-        await control.delete_runtime(access_token, rt.resource_name, allow_missing=True)
-    except Exception:
-        pass
-
     deps = session.exec(
         select(Deployment).where(
             Deployment.runtime_id == rt.id,
             Deployment.status.in_(["PENDING", "SYNCING", "BUILDING", "RUNNING"]),  # type: ignore[attr-defined]
         )
     ).all()
-    for dep in deps:
-        dep.status = "STOPPED"
-        dep.finished_at = utcnow()
-        dep.updated_at = utcnow()
-        session.add(dep)
+    if deps:
+        from app.services.deployer import stop_deployment
+
+        for dep in deps:
+            try:
+                await stop_deployment(session, dep)
+            except Exception:
+                dep.status = "STOPPED"
+                dep.health_status = "unknown"
+                dep.finished_at = dep.finished_at or utcnow()
+                dep.updated_at = utcnow()
+                session.add(dep)
+
+    control = registry.get_control(rt.provider_mode)
+    try:
+        access_token = await get_valid_access_token(session, rt.provider_mode)
+        await control.delete_runtime(access_token, rt.resource_name, allow_missing=True)
+    except Exception:
+        pass
 
     rt.status = "DELETED"
     rt.updated_at = utcnow()

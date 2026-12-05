@@ -23,11 +23,18 @@ class SecretVault:
                 raw_key = key_file.read_text(encoding="utf-8").strip()
             else:
                 raw_key = Fernet.generate_key().decode("ascii")
-                key_file.write_text(raw_key, encoding="utf-8")
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
                 try:
-                    os.chmod(key_file, 0o600)
-                except OSError:
-                    pass
+                    fd = os.open(str(key_file), flags, 0o600)
+                except FileExistsError:
+                    raw_key = key_file.read_text(encoding="utf-8").strip()
+                else:
+                    try:
+                        os.fchmod(fd, 0o600)
+                    except OSError:
+                        pass
+                    with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                        fp.write(raw_key)
         self._fernet = Fernet(self._normalize_key(raw_key))
 
     @staticmethod

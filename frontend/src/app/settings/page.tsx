@@ -4,11 +4,13 @@ import React, { useCallback, useEffect, useState } from "react";
 import { Bell, CheckCircle2, KeyRound, Lock, Plus, Shield, Trash2 } from "lucide-react";
 import { api, formatTier } from "@/lib/api";
 import type { AlertEvent, AlertRule, SystemStatus } from "@/lib/types";
+import { useConsoleEvents } from "@/components/AppShell";
 import { useAuth } from "@/components/AuthProvider";
 import { StatusBadge } from "@/components/StatusBadge";
 
 export default function SettingsPage() {
   const { user, hasRole } = useAuth();
+  const { setSystemStatus } = useConsoleEvents();
   const isAdmin = hasRole("admin");
 
   const [status, setStatus] = useState<SystemStatus | null>(null);
@@ -53,6 +55,7 @@ export default function SettingsPage() {
     try {
       const st = await api.switchMode(mode);
       setStatus(st);
+      setSystemStatus(st);
       setNotice(`已切换至 ${mode.toUpperCase()} 模式`);
     } catch (e) {
       setError(e instanceof Error ? e.message : "切换失败");
@@ -366,8 +369,13 @@ export default function SettingsPage() {
                         type="checkbox"
                         checked={r.enabled}
                         onChange={async (e) => {
-                          await api.updateAlertRule(r.id, { enabled: e.target.checked });
-                          await load();
+                          try {
+                            setError("");
+                            await api.updateAlertRule(r.id, { enabled: e.target.checked });
+                            await load();
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : "更新告警规则失败");
+                          }
                         }}
                         className="accent-blue-500"
                       />
@@ -375,8 +383,13 @@ export default function SettingsPage() {
                     </label>
                     <button
                       onClick={async () => {
-                        await api.deleteAlertRule(r.id);
-                        await load();
+                        try {
+                          setError("");
+                          await api.deleteAlertRule(r.id);
+                          await load();
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : "删除告警规则失败");
+                        }
                       }}
                       className="rounded border border-rose-500/30 p-1 text-rose-400 hover:bg-rose-500/10"
                     >

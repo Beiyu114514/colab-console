@@ -51,6 +51,27 @@ def _to_ws_url(http_url: str) -> str:
 class LiveJupyterProxyProvider(JupyterProxyProvider):
     """Talks directly to a Colab runtime's Jupyter Server via X-Colab-Runtime-Proxy-Token."""
 
+    def __init__(self, transport: Optional[httpx.AsyncBaseTransport] = None) -> None:
+        self._transport = transport
+        self._client: Optional[httpx.AsyncClient] = None
+        self._client_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if self._client is None or self._client.is_closed or self._client_loop is not loop:
+            self._client = httpx.AsyncClient(
+                transport=self._transport,
+                limits=httpx.Limits(max_connections=60, max_keepalive_connections=20),
+            )
+            self._client_loop = loop
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
+        self._client_loop = None
+
     def _headers(self, conn: RuntimeConnection, extra: Optional[dict[str, str]] = None) -> dict[str, str]:
         h = {
             "X-Colab-Runtime-Proxy-Token": conn.proxy_token,
@@ -74,14 +95,15 @@ class LiveJupyterProxyProvider(JupyterProxyProvider):
         if json_body is not None:
             headers["Content-Type"] = "application/json"
 
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.request(
-                method=method,
-                url=url,
-                headers=headers,
-                json=json_body,
-                params=params,
-            )
+        client = self._get_client()
+        resp = await client.request(
+            method=method,
+            url=url,
+            headers=headers,
+            json=json_body,
+            params=params,
+            timeout=timeout,
+        )
         if resp.status_code == 404:
             raise ColabAPIError(
                 "Colab runtime proxy returned 404 (expired proxy token or stopped runtime).",
@@ -319,17 +341,12 @@ class LiveJupyterProxyProvider(JupyterProxyProvider):
         if range_header:
             headers["Range"] = range_header
 
-        client = httpx.AsyncClient(timeout=None)
-        try:
-            req = client.build_request("GET", url, headers=headers)
-            resp = await client.send(req, stream=True)
-        except Exception:
-            await client.aclose()
-            raise
+        client = self._get_client()
+        req = client.build_request("GET", url, headers=headers, timeout=None)
+        resp = await client.send(req, stream=True)
         if resp.status_code >= 400:
             body = await resp.aread()
             await resp.aclose()
-            await client.aclose()
             raise ColabAPIError(
                 f"Download failed ({resp.status_code}): {body.decode('utf-8', errors='replace')[:300]}",
                 status_code=resp.status_code,
@@ -346,6 +363,5 @@ class LiveJupyterProxyProvider(JupyterProxyProvider):
                     yield chunk
             finally:
                 await resp.aclose()
-                await client.aclose()
 
         return resp.status_code, out_headers, _iter()

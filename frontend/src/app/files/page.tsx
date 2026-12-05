@@ -31,11 +31,16 @@ function FilesContent() {
   const [notice, setNotice] = useState("");
 
   useEffect(() => {
-    api.listRuntimes().then((rts) => {
-      const ready = rts.filter((r) => r.status === "READY");
-      setRuntimes(ready);
-      setRtId((prev) => (prev && ready.some((r) => r.id === prev) ? prev : ready[0]?.id || ""));
-    });
+    api
+      .listRuntimes()
+      .then((rts) => {
+        const ready = rts.filter((r) => r.status === "READY");
+        setRuntimes(ready);
+        setRtId((prev) => (prev && ready.some((r) => r.id === prev) ? prev : ready[0]?.id || ""));
+      })
+      .catch((e) => {
+        setError(e instanceof Error ? e.message : "加载运行时列表失败");
+      });
   }, []);
 
   const loadFiles = useCallback(async () => {
@@ -132,7 +137,12 @@ function FilesContent() {
               type="file"
               multiple
               className="hidden"
-              onChange={(e) => handleUpload(e.target.files)}
+              onChange={(e) => {
+                const input = e.currentTarget;
+                void handleUpload(input.files).finally(() => {
+                  input.value = "";
+                });
+              }}
             />
           </label>
           </>
@@ -278,8 +288,13 @@ function FilesContent() {
                       <button
                         onClick={async () => {
                           if (!confirm(`确认删除 ${item.path}？`)) return;
-                          await api.deleteFile(rtId, item.path);
-                          await loadFiles();
+                          try {
+                            setError("");
+                            await api.deleteFile(rtId, item.path);
+                            await loadFiles();
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : "删除文件失败");
+                          }
                         }}
                         className="rounded border border-rose-500/30 p-1 text-rose-400 hover:bg-rose-500/10"
                       >

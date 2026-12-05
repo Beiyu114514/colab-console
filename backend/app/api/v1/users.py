@@ -1,6 +1,8 @@
 import ipaddress
+import threading
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from app.core.config import get_settings
@@ -33,6 +35,7 @@ from app.models.schemas import (
 )
 
 router = APIRouter(prefix="/api/v1/users", tags=["users-auth"])
+_SETUP_LOCK = threading.Lock()
 
 
 def _client_ip(request: Request) -> str:
@@ -82,30 +85,38 @@ def setup_initial_admin(
     response: Response,
     session: Session = Depends(get_session),
 ) -> LoginOut:
-    if session.exec(select(User)).first() is not None:
-        raise HTTPException(
-            status_code=403,
-            detail="Initial administrator has already been configured.",
+    with _SETUP_LOCK:
+        if session.exec(select(User)).first() is not None:
+            raise HTTPException(
+                status_code=403,
+                detail="Initial administrator has already been configured.",
+            )
+
+        admin = User(
+            username=body.username.strip().lower(),
+            display_name=body.display_name.strip() or body.username.strip(),
+            password_hash=hash_password(body.password),
+            role="admin",
+            is_active=True,
+            created_by="web_setup",
         )
+        session.add(admin)
+        try:
+            session.commit()
+        except IntegrityError as exc:
+            session.rollback()
+            raise HTTPException(
+                status_code=403,
+                detail="Initial administrator has already been configured.",
+            ) from exc
+        session.refresh(admin)
 
-    admin = User(
-        username=body.username.strip().lower(),
-        display_name=body.display_name.strip() or body.username.strip(),
-        password_hash=hash_password(body.password),
-        role="admin",
-        is_active=True,
-        created_by="web_setup",
-    )
-    session.add(admin)
-    session.commit()
-    session.refresh(admin)
-
-    raw_token, sess = create_user_session(
-        session,
-        admin,
-        ip_address=_client_ip(request),
-        user_agent=request.headers.get("user-agent", ""),
-    )
+        raw_token, sess = create_user_session(
+            session,
+            admin,
+            ip_address=_client_ip(request),
+            user_agent=request.headers.get("user-agent", ""),
+        )
     set_session_cookie(response, raw_token)
     return LoginOut(
         access_token=raw_token,
@@ -241,6 +252,7 @@ def create_user(
 def update_user(
     user_id: str,
     body: UserUpdateIn,
+    request: Request,
     admin: User = Depends(require_admin),
     session: Session = Depends(get_session),
 ) -> UserOut:
@@ -278,10 +290,13 @@ def update_user(
     session.commit()
     session.refresh(target)
 
-    if must_revoke and target.id != admin.id:
-        revoke_all_user_sessions(session, target.id)
-    elif body.is_active is False:
-        revoke_all_user_sessions(session, target.id)
+    if must_revoke:
+        if target.id == admin.id and body.is_active is not False:
+            current_raw = extract_token_from_request(request)
+            current_hash = hash_token(current_raw) if current_raw else None
+            revoke_all_user_sessions(session, target.id, exclude_token_hash=current_hash)
+        else:
+            revoke_all_user_sessions(session, target.id)
 
     return user_to_out(target)
 

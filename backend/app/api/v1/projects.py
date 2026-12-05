@@ -3,6 +3,7 @@ import json
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Query, Request
+from sqlalchemy import func
 from sqlmodel import Session, select
 from sse_starlette.sse import EventSourceResponse
 
@@ -10,7 +11,7 @@ from app.core.crypto import get_vault, mask_secret_dict
 from app.core.db import get_engine, get_session
 from app.core.events import event_bus
 from app.core.security import require_operator, require_viewer
-from app.models.entities import Deployment, Project, User, utcnow
+from app.models.entities import Deployment, Project, RuntimeRecord, User, utcnow
 from app.models.schemas import (
     DeploymentOut,
     DeployRequestIn,
@@ -22,6 +23,7 @@ from app.providers.base import ColabAPIError
 from app.services.deployer import (
     deploy_project,
     deployment_to_out,
+    ensure_log_tailer,
     read_deployment_log_chunk,
     stop_deployment,
     sync_deployment_checkpoint,
@@ -32,19 +34,43 @@ from app.services.deployer import (
     validate_health_path,
     validate_health_port,
 )
+from app.services.monitor import sanitize_public_url
 from app.services.runtime_service import slugify
 
 router = APIRouter(prefix="/api/v1", tags=["projects"])
 
 
-def project_to_out(session: Session, project: Project) -> ProjectOut:
+def _build_deployment_out(
+    dep: Deployment,
+    project: Optional[Project],
+    rt: Optional[RuntimeRecord],
+) -> DeploymentOut:
+    return DeploymentOut(
+        id=dep.id,
+        project_id=dep.project_id,
+        project_name=project.name if project else dep.project_id,
+        project_kind=project.kind if project else "JOB",
+        runtime_id=dep.runtime_id,
+        runtime_label=(rt.display_name or rt.resource_name) if rt else dep.runtime_id,
+        status=dep.status,
+        trigger_reason=dep.trigger_reason,
+        pid=dep.pid,
+        workdir=dep.workdir,
+        log_path=dep.log_path,
+        public_url=sanitize_public_url(dep.public_url, rt.provider_mode if rt else "live"),
+        health_status=dep.health_status,
+        exit_code=dep.exit_code,
+        error_message=dep.error_message,
+        checkpoint_synced_at=dep.checkpoint_synced_at,
+        started_at=dep.started_at,
+        finished_at=dep.finished_at,
+        updated_at=dep.updated_at,
+    )
+
+
+def _build_project_out(project: Project, latest_dep_out: Optional[DeploymentOut]) -> ProjectOut:
     vault = get_vault()
     env_dict = vault.decrypt_json(project.enc_env_json) if project.enc_env_json else {}
-    latest_dep = session.exec(
-        select(Deployment)
-        .where(Deployment.project_id == project.id)
-        .order_by(Deployment.started_at.desc())
-    ).first()
     return ProjectOut(
         id=project.id,
         name=project.name,
@@ -71,7 +97,19 @@ def project_to_out(session: Session, project: Project) -> ProjectOut:
         env_masked=mask_secret_dict(env_dict),
         created_at=project.created_at,
         updated_at=project.updated_at,
-        latest_deployment=deployment_to_out(session, latest_dep) if latest_dep else None,
+        latest_deployment=latest_dep_out,
+    )
+
+
+def project_to_out(session: Session, project: Project) -> ProjectOut:
+    latest_dep = session.exec(
+        select(Deployment)
+        .where(Deployment.project_id == project.id)
+        .order_by(Deployment.started_at.desc())
+    ).first()
+    return _build_project_out(
+        project,
+        deployment_to_out(session, latest_dep) if latest_dep else None,
     )
 
 
@@ -80,8 +118,47 @@ def list_projects(
     _user: User = Depends(require_viewer),
     session: Session = Depends(get_session),
 ) -> list[ProjectOut]:
-    rows = session.exec(select(Project).order_by(Project.updated_at.desc())).all()
-    return [project_to_out(session, p) for p in rows]
+    rows = list(session.exec(select(Project).order_by(Project.updated_at.desc())).all())
+    if not rows:
+        return []
+    proj_ids = [p.id for p in rows]
+    proj_by_id = {p.id: p for p in rows}
+
+    # Batch-fetch latest deployment per project (by started_at) and associated runtimes
+    latest_subq = (
+        select(
+            Deployment.project_id,
+            func.max(Deployment.started_at).label("max_started"),
+        )
+        .where(Deployment.project_id.in_(proj_ids))  # type: ignore[attr-defined]
+        .group_by(Deployment.project_id)
+        .subquery()
+    )
+    dep_rows = session.exec(
+        select(Deployment).join(
+            latest_subq,
+            (Deployment.project_id == latest_subq.c.project_id)
+            & (Deployment.started_at == latest_subq.c.max_started),
+        )
+    ).all()
+    latest_dep_by_proj: dict[str, Deployment] = {}
+    for d in dep_rows:
+        latest_dep_by_proj[d.project_id] = d
+
+    rt_ids = list({d.runtime_id for d in latest_dep_by_proj.values()})
+    rt_by_id: dict[str, RuntimeRecord] = {}
+    if rt_ids:
+        rt_rows = session.exec(
+            select(RuntimeRecord).where(RuntimeRecord.id.in_(rt_ids))  # type: ignore[attr-defined]
+        ).all()
+        rt_by_id = {r.id: r for r in rt_rows}
+
+    out: list[ProjectOut] = []
+    for p in rows:
+        dep = latest_dep_by_proj.get(p.id)
+        dep_out = _build_deployment_out(dep, proj_by_id.get(dep.project_id), rt_by_id.get(dep.runtime_id)) if dep else None
+        out.append(_build_project_out(p, dep_out))
+    return out
 
 
 @router.post("/projects", response_model=ProjectOut)
@@ -164,6 +241,8 @@ def update_project(
     env_vars = data.pop("env_vars", None)
     for k, v in data.items():
         setattr(project, k, v)
+    if project.preferred_variant == "VARIANT_CPU":
+        project.preferred_accelerator = ""
     if project.source_type == "GIT" and (project.repo_url or "").strip():
         project.repo_url = validate_git_repo_url(project.repo_url)
         project.branch = validate_git_branch(project.branch or "main")
@@ -237,8 +316,20 @@ def list_deployments(
         stmt = stmt.where(Deployment.project_id == project_id)
     if runtime_id:
         stmt = stmt.where(Deployment.runtime_id == runtime_id)
-    rows = session.exec(stmt.order_by(Deployment.started_at.desc()).limit(limit)).all()
-    return [deployment_to_out(session, d) for d in rows]
+    rows = list(session.exec(stmt.order_by(Deployment.started_at.desc()).limit(limit)).all())
+    if not rows:
+        return []
+    proj_ids = list({d.project_id for d in rows})
+    rt_ids = list({d.runtime_id for d in rows})
+    proj_by_id = {
+        p.id: p
+        for p in session.exec(select(Project).where(Project.id.in_(proj_ids))).all()  # type: ignore[attr-defined]
+    }
+    rt_by_id = {
+        r.id: r
+        for r in session.exec(select(RuntimeRecord).where(RuntimeRecord.id.in_(rt_ids))).all()  # type: ignore[attr-defined]
+    }
+    return [_build_deployment_out(d, proj_by_id.get(d.project_id), rt_by_id.get(d.runtime_id)) for d in rows]
 
 
 @router.get("/deployments/{deployment_id}", response_model=DeploymentOut)
@@ -330,13 +421,20 @@ async def stream_deployment_logs(
         dep = session.get(Deployment, deployment_id)
         if not dep:
             raise ColabAPIError("Deployment not found", status_code=404)
-        initial_text, _ = await read_deployment_log_chunk(session, dep, offset=0)
 
     async def _gen():
+        # Subscribe BEFORE reading the initial log snapshot so no lines emitted in between are lost
         queue = event_bus.subscribe_logs(deployment_id)
         try:
-            if initial_text:
-                yield {"event": "log", "data": json.dumps({"text": initial_text})}
+            with Session(get_engine()) as session:
+                dep_now = session.get(Deployment, deployment_id)
+                if dep_now:
+                    initial_text, next_offset = await read_deployment_log_chunk(session, dep_now, offset=0)
+                    if dep_now.status not in ("SUCCEEDED", "FAILED", "STOPPED", "LOST"):
+                        ensure_log_tailer(deployment_id, start_offset=next_offset)
+                else:
+                    initial_text = ""
+            yield {"event": "log", "data": json.dumps({"text": initial_text, "reset": True})}
             while True:
                 if await request.is_disconnected():
                     break

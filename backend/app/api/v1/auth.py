@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import RedirectResponse
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from app.core.config import get_settings
 from app.core.db import get_session
@@ -67,8 +67,15 @@ async def google_callback(
     if not validate_oauth_state(state):
         raise HTTPException(status_code=400, detail="Invalid or expired OAuth state")
     settings = get_settings()
-    registry.set_mode("live")
+    if not settings.has_google_oauth_config:
+        raise ColabAPIError(
+            "Cannot complete Google OAuth callback: GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are empty.",
+            status_code=400,
+            reason="OAUTH_NOT_CONFIGURED",
+        )
+    # Complete OAuth exchange before switching global mode to live
     await complete_google_oauth_callback(session, code, registry.live_control)
+    registry.set_mode("live")
     try:
         await sync_runtimes_from_provider(session)
     except Exception:
@@ -82,8 +89,9 @@ def logout(
     session: Session = Depends(get_session),
 ) -> dict[str, str]:
     if registry.mode == "live":
-        acc = get_active_account(session, "live")
-        if acc:
+        accounts = session.exec(select(OAuthAccount).where(OAuthAccount.mode == "live")).all()
+        for acc in accounts:
             session.delete(acc)
+        if accounts:
             session.commit()
     return {"status": "logged_out"}

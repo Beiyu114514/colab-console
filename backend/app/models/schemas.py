@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Annotated, Literal, Optional
 
-from pydantic import AfterValidator, BaseModel, Field, PlainSerializer
+from pydantic import AfterValidator, BaseModel, Field, PlainSerializer, field_validator
 
 
 def _ensure_utc(value: datetime) -> datetime:
@@ -109,7 +109,7 @@ class ProjectCreateIn(BaseModel):
 
 
 class ProjectUpdateIn(BaseModel):
-    name: Optional[str] = None
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
     description: Optional[str] = None
     kind: Optional[Literal["JOB", "SERVICE"]] = None
     source_type: Optional[Literal["GIT", "UPLOAD", "INLINE"]] = None
@@ -117,7 +117,7 @@ class ProjectUpdateIn(BaseModel):
     branch: Optional[str] = None
     inline_script: Optional[str] = None
     install_cmd: Optional[str] = None
-    start_cmd: Optional[str] = None
+    start_cmd: Optional[str] = Field(default=None, min_length=1)
     preferred_variant: Optional[str] = None
     preferred_accelerator: Optional[str] = None
     preferred_shape: Optional[str] = None
@@ -129,6 +129,13 @@ class ProjectUpdateIn(BaseModel):
     checkpoint_dir: Optional[str] = None
     checkpoint_target_uri: Optional[str] = None
     env_vars: Optional[dict[str, str]] = None
+
+    @field_validator("name", "start_cmd")
+    @classmethod
+    def _reject_blank(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None and not value.strip():
+            raise ValueError("Field must not be blank.")
+        return value.strip() if value is not None else None
 
 
 class ProjectOut(BaseModel):

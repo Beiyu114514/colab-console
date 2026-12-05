@@ -85,9 +85,32 @@ async def fetch_google_userinfo(access_token: str) -> dict[str, Any]:
 class LiveColabControlProvider(ColabControlProvider):
     """Official Google Colab API client (https://colaboratory.googleapis.com)."""
 
-    def __init__(self, base_url: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        base_url: Optional[str] = None,
+        transport: Optional[httpx.AsyncBaseTransport] = None,
+    ) -> None:
         settings = get_settings()
         self.base_url = (base_url or settings.colab_api_base_url).rstrip("/")
+        self._transport = transport
+        self._client: Optional[httpx.AsyncClient] = None
+        self._client_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if self._client is None or self._client.is_closed or self._client_loop is not loop:
+            self._client = httpx.AsyncClient(
+                transport=self._transport,
+                limits=httpx.Limits(max_connections=40, max_keepalive_connections=15),
+            )
+            self._client_loop = loop
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
+        self._client_loop = None
 
     async def _request(
         self,
@@ -108,16 +131,17 @@ class LiveColabControlProvider(ColabControlProvider):
             headers["Content-Type"] = "application/json"
 
         last_exc: Optional[Exception] = None
+        client = self._get_client()
         for attempt in range(max_retries):
             try:
-                async with httpx.AsyncClient(timeout=timeout) as client:
-                    resp = await client.request(
-                        method=method,
-                        url=url,
-                        headers=headers,
-                        params=params,
-                        json=json_body,
-                    )
+                resp = await client.request(
+                    method=method,
+                    url=url,
+                    headers=headers,
+                    params=params,
+                    json=json_body,
+                    timeout=timeout,
+                )
             except httpx.HTTPError as exc:
                 last_exc = exc
                 if attempt < max_retries - 1:

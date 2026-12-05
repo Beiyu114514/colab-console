@@ -1,6 +1,13 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
@@ -26,11 +33,73 @@ const ROLE_BADGE_STYLE: Record<string, string> = {
   viewer: "bg-slate-500/20 text-slate-300 border-slate-600/40",
 };
 
+const GLOBAL_SSE_EVENTS = [
+  "metric_sampled",
+  "deployment_updated",
+  "runtime_updated",
+  "runtime_deleted",
+  "runtime_lost",
+  "runtime_token_refreshed",
+  "alert_triggered",
+] as const;
+
+type EventListenerFn = (eventType: string, payload: unknown) => void;
+
+interface ConsoleEventsContextValue {
+  systemStatus: SystemStatus | null;
+  sseConnected: boolean;
+  setSystemStatus: (st: SystemStatus) => void;
+  refreshSystemStatus: () => Promise<void>;
+  subscribeEvents: (eventTypes: string[], fn: EventListenerFn) => () => void;
+}
+
+const ConsoleEventsContext = createContext<ConsoleEventsContextValue>({
+  systemStatus: null,
+  sseConnected: false,
+  setSystemStatus: () => {},
+  refreshSystemStatus: async () => {},
+  subscribeEvents: () => () => {},
+});
+
+export function useConsoleEvents() {
+  return useContext(ConsoleEventsContext);
+}
+
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const { user, hasRole, logout } = useAuth();
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [sseConnected, setSseConnected] = useState(false);
+  const listenersRef = useRef<Map<string, Set<EventListenerFn>>>(new Map());
+
+  const refreshSystemStatus = useCallback(async () => {
+    try {
+      const st = await api.getAuthStatus();
+      setStatus(st);
+    } catch {
+      // Backend may still be booting
+    }
+  }, []);
+
+  const subscribeEvents = useCallback((eventTypes: string[], fn: EventListenerFn) => {
+    for (const t of eventTypes) {
+      let set = listenersRef.current.get(t);
+      if (!set) {
+        set = new Set();
+        listenersRef.current.set(t, set);
+      }
+      set.add(fn);
+    }
+    return () => {
+      for (const t of eventTypes) {
+        const set = listenersRef.current.get(t);
+        if (set) {
+          set.delete(fn);
+          if (set.size === 0) listenersRef.current.delete(t);
+        }
+      }
+    };
+  }, []);
 
   const navItems = [
     { href: "/", label: "总览监控", icon: LayoutDashboard, show: true },
@@ -45,27 +114,61 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!user) return;
     let active = true;
-    const load = async () => {
-      try {
-        const st = await api.getAuthStatus();
+    api
+      .getAuthStatus()
+      .then((st) => {
         if (active) setStatus(st);
-      } catch {
+      })
+      .catch(() => {
         // Backend may still be booting
-      }
-    };
-    load();
+      });
 
     const es = new EventSource(sseUrl("/api/v1/events/stream"), { withCredentials: true });
-    es.onopen = () => setSseConnected(true);
-    es.onerror = () => setSseConnected(false);
+    es.onopen = () => {
+      if (active) setSseConnected(true);
+    };
+    es.onerror = () => {
+      if (active) setSseConnected(false);
+    };
+    const handlers: Array<[string, EventListener]> = [];
+    for (const eventType of GLOBAL_SSE_EVENTS) {
+      const handler: EventListener = (ev) => {
+        let payload: unknown = null;
+        try {
+          payload = JSON.parse((ev as MessageEvent).data);
+        } catch {
+          payload = (ev as MessageEvent).data;
+        }
+        const subs = listenersRef.current.get(eventType);
+        if (subs) {
+          for (const fn of Array.from(subs)) {
+            fn(eventType, payload);
+          }
+        }
+      };
+      es.addEventListener(eventType, handler);
+      handlers.push([eventType, handler]);
+    }
     return () => {
       active = false;
+      for (const [eventType, handler] of handlers) {
+        es.removeEventListener(eventType, handler);
+      }
       es.close();
     };
   }, [user]);
 
   return (
-    <div className="flex min-h-screen bg-[#0b0f17] text-slate-100">
+    <ConsoleEventsContext.Provider
+      value={{
+        systemStatus: status,
+        sseConnected,
+        setSystemStatus: setStatus,
+        refreshSystemStatus,
+        subscribeEvents,
+      }}
+    >
+      <div className="flex min-h-screen bg-[#0b0f17] text-slate-100">
       {/* Sidebar */}
       <aside className="sticky top-0 flex h-screen w-60 shrink-0 flex-col border-r border-slate-800/80 bg-[#0e1420]">
         <div className="flex items-center gap-2.5 border-b border-slate-800/80 px-5 py-4">
@@ -187,5 +290,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <main className="mx-auto w-full max-w-7xl flex-1 p-6">{children}</main>
       </div>
     </div>
+    </ConsoleEventsContext.Provider>
   );
 }

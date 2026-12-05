@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
+import logging
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,6 +17,8 @@ from app.services.monitor import run_monitor_pass
 from app.services.runtime_service import seed_demo_data_if_empty
 from app.services.token_refresher import run_token_refresh_pass
 
+logger = logging.getLogger(__name__)
+
 
 async def _token_refresh_loop() -> None:
     while True:
@@ -25,7 +28,7 @@ async def _token_refresh_loop() -> None:
         except asyncio.CancelledError:
             raise
         except Exception:
-            pass
+            logger.exception("Unhandled error in background token refresh loop")
         await asyncio.sleep(60)
 
 
@@ -38,7 +41,7 @@ async def _monitor_loop() -> None:
         except asyncio.CancelledError:
             raise
         except Exception:
-            pass
+            logger.exception("Unhandled error in background runtime monitor loop")
         await asyncio.sleep(interval)
 
 
@@ -49,8 +52,8 @@ async def lifespan(_app: FastAPI):
         bootstrap_initial_admin(session)
     await seed_demo_data_if_empty()
     tasks = [
-        asyncio.create_task(_token_refresh_loop()),
-        asyncio.create_task(_monitor_loop()),
+        asyncio.create_task(_token_refresh_loop(), name="token-refresh-loop"),
+        asyncio.create_task(_monitor_loop(), name="monitor-loop"),
     ]
     try:
         yield
@@ -58,6 +61,7 @@ async def lifespan(_app: FastAPI):
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await registry.aclose()
 
 
 def create_app() -> FastAPI:

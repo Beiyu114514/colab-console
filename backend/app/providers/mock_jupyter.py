@@ -278,16 +278,50 @@ class MockJupyterProxyProvider(JupyterProxyProvider):
             "accept-ranges": "bytes",
         }
 
-        if range_header and range_header.startswith("bytes="):
-            spec = range_header.replace("bytes=", "", 1).split(",")[0].strip()
-            s_part, _, e_part = spec.partition("-")
-            if s_part:
-                start = max(0, int(s_part))
-            if e_part:
-                end = min(file_size - 1, int(e_part))
-            if start <= end < file_size:
-                status = 206
-                headers["content-range"] = f"bytes {start}-{end}/{file_size}"
+        if range_header and range_header.strip().lower().startswith("bytes="):
+            spec = range_header.strip()[6:].split(",")[0].strip()
+            if "-" in spec:
+                s_part, _, e_part = spec.partition("-")
+                s_part = s_part.strip()
+                e_part = e_part.strip()
+                parsed_ok = False
+                if not s_part and e_part:
+                    # Suffix range: bytes=-N (last N bytes)
+                    try:
+                        suffix_len = int(e_part)
+                        if suffix_len > 0:
+                            if file_size == 0:
+                                start, end = 0, -1
+                            else:
+                                start = max(0, file_size - suffix_len)
+                                end = file_size - 1
+                                status = 206
+                                headers["content-range"] = f"bytes {start}-{end}/{file_size}"
+                            parsed_ok = True
+                    except ValueError:
+                        parsed_ok = False
+                elif s_part:
+                    try:
+                        req_start = int(s_part)
+                        req_end = int(e_part) if e_part else file_size - 1
+                        if req_start >= 0 and (not e_part or req_end >= req_start):
+                            if file_size == 0 or req_start >= file_size:
+                                raise ColabAPIError(
+                                    "Requested range not satisfiable",
+                                    status_code=416,
+                                    reason="RANGE_NOT_SATISFIABLE",
+                                )
+                            start = req_start
+                            end = min(file_size - 1, req_end)
+                            status = 206
+                            headers["content-range"] = f"bytes {start}-{end}/{file_size}"
+                            parsed_ok = True
+                    except ValueError:
+                        parsed_ok = False
+                if not parsed_ok and status != 206:
+                    # Per RFC 9110, ignore syntactically invalid Range headers and serve full 200
+                    start = 0
+                    end = file_size - 1
 
         length = max(0, end - start + 1) if file_size > 0 else 0
         headers["content-length"] = str(length)

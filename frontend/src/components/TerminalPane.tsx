@@ -49,17 +49,20 @@ export const TerminalPane = React.forwardRef<
     fitAddon.fit();
     termRef.current = term;
 
+    let disposed = false;
     onStateChange?.("connecting");
     const ws = new WebSocket(wsAuthUrl(`/api/v1/runtimes/${runtimeId}/terminal`));
     wsRef.current = ws;
 
     ws.onopen = () => {
+      if (disposed) return;
       onStateChange?.("open");
       fitAddon.fit();
       ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
     };
 
     ws.onmessage = (ev) => {
+      if (disposed) return;
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === "output" && typeof msg.data === "string") {
@@ -71,17 +74,19 @@ export const TerminalPane = React.forwardRef<
     };
 
     ws.onclose = () => {
+      if (disposed) return;
       onStateChange?.("closed");
       term.write("\r\n\x1b[33m[连接已断开，点击「重连」恢复终端]\x1b[0m\r\n");
     };
 
     const dataDisposable = term.onData((data) => {
-      if (ws.readyState === WebSocket.OPEN) {
+      if (!disposed && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: "input", data }));
       }
     });
 
     const handleResize = () => {
+      if (disposed) return;
       fitAddon.fit();
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
@@ -90,8 +95,12 @@ export const TerminalPane = React.forwardRef<
     window.addEventListener("resize", handleResize);
 
     return () => {
+      disposed = true;
       window.removeEventListener("resize", handleResize);
       dataDisposable.dispose();
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onclose = null;
       ws.close();
       term.dispose();
     };

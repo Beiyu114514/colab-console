@@ -1,12 +1,15 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import re
 import shutil
 from typing import Any, Optional
 import uuid
 
 from app.core.config import get_settings
 from app.providers.base import ColabAPIError, ColabControlProvider
+
+_SAFE_RUNTIME_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$")
 
 
 SPEC_CATALOG: list[dict[str, Any]] = [
@@ -107,7 +110,12 @@ class MockColabControlProvider(ColabControlProvider):
 
     def runtime_fs_root(self, resource_name: str) -> Path:
         rid = resource_name.split("/")[-1]
-        p = self.root_dir / rid
+        if not rid or ".." in rid or not _SAFE_RUNTIME_ID_RE.match(rid):
+            raise ColabAPIError("Invalid mock runtime identifier.", status_code=400, reason="INVALID_RUNTIME_ID")
+        base = self.root_dir.resolve()
+        p = (base / rid).resolve()
+        if base not in p.parents:
+            raise ColabAPIError("Mock runtime path escapes root.", status_code=400, reason="INVALID_RUNTIME_ID")
         (p / "content").mkdir(parents=True, exist_ok=True)
         (p / "tmp" / "colab_console").mkdir(parents=True, exist_ok=True)
         return p
@@ -176,8 +184,24 @@ class MockColabControlProvider(ColabControlProvider):
         runtime_id: Optional[str] = None,
         request_id: Optional[str] = None,
     ) -> dict[str, Any]:
-        rid = runtime_id or f"m-{uuid.uuid4().hex[:10]}"
+        if runtime_id is not None:
+            clean_rid = runtime_id.strip()
+            if not clean_rid or ".." in clean_rid or not _SAFE_RUNTIME_ID_RE.match(clean_rid):
+                raise ColabAPIError(
+                    "Invalid runtime_id.",
+                    status_code=400,
+                    reason="INVALID_RUNTIME_ID",
+                )
+            rid = clean_rid
+        else:
+            rid = f"m-{uuid.uuid4().hex[:10]}"
         resource_name = f"runtimes/{rid}"
+        if resource_name in self._runtimes:
+            raise ColabAPIError(
+                f"Runtime {resource_name} already exists.",
+                status_code=409,
+                reason="ALREADY_EXISTS",
+            )
         op_name = f"operations/op-{uuid.uuid4().hex[:12]}"
 
         self.runtime_fs_root(resource_name)

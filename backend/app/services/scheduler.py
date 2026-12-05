@@ -33,6 +33,13 @@ async def select_or_provision_runtime(
                 status_code=400,
                 reason="RUNTIME_UNAVAILABLE",
             )
+        if rt.provider_mode != mode:
+            raise ColabAPIError(
+                f"Specified runtime {explicit_runtime_id} belongs to '{rt.provider_mode}' mode, "
+                f"which does not match active mode '{mode}'.",
+                status_code=400,
+                reason="RUNTIME_MODE_MISMATCH",
+            )
         return rt, "explicit_runtime"
 
     if not force_new and not project.exclusive_runtime:
@@ -49,6 +56,8 @@ async def select_or_provision_runtime(
             if project.preferred_variant != "VARIANT_CPU" and project.preferred_accelerator:
                 if rt.accelerator != project.preferred_accelerator:
                     continue
+            if project.preferred_shape and rt.shape != project.preferred_shape:
+                continue
 
             # Exclude runtimes currently hosting an exclusive project
             active_deps = session.exec(

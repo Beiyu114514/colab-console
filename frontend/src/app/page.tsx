@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   Activity,
@@ -12,7 +12,7 @@ import {
   Rocket,
   Square,
 } from "lucide-react";
-import { api, safeExternalHttpUrl, sseUrl } from "@/lib/api";
+import { api, safeExternalHttpUrl } from "@/lib/api";
 import type {
   AlertEvent,
   DashboardSummary,
@@ -20,13 +20,16 @@ import type {
   MetricSample,
   RuntimeItem,
 } from "@/lib/types";
+import { useConsoleEvents } from "@/components/AppShell";
 import { useAuth } from "@/components/AuthProvider";
 import { MetricChart } from "@/components/MetricChart";
 import { StatusBadge } from "@/components/StatusBadge";
 
 export default function DashboardPage() {
   const { hasRole } = useAuth();
+  const { subscribeEvents } = useConsoleEvents();
   const canOperate = hasRole("operator");
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [runtimes, setRuntimes] = useState<RuntimeItem[]>([]);
   const [selectedRtId, setSelectedRtId] = useState<string>("");
@@ -63,19 +66,33 @@ export default function DashboardPage() {
   useEffect(() => {
     loadAll();
     const timer = setInterval(loadAll, 8000);
-    const es = new EventSource(sseUrl("/api/v1/events/stream"), { withCredentials: true });
-    const onEvent = () => {
-      loadAll();
+    const scheduleReload = () => {
+      if (debounceRef.current) return;
+      debounceRef.current = setTimeout(() => {
+        debounceRef.current = null;
+        loadAll();
+      }, 750);
     };
-    es.addEventListener("metric_sampled", onEvent);
-    es.addEventListener("deployment_updated", onEvent);
-    es.addEventListener("runtime_updated", onEvent);
-    es.addEventListener("alert_triggered", onEvent);
+    const unsubscribe = subscribeEvents(
+      [
+        "metric_sampled",
+        "deployment_updated",
+        "runtime_updated",
+        "runtime_deleted",
+        "runtime_lost",
+        "alert_triggered",
+      ],
+      scheduleReload
+    );
     return () => {
       clearInterval(timer);
-      es.close();
+      unsubscribe();
+      if (debounceRef.current) {
+        clearTimeout(debounceRef.current);
+        debounceRef.current = null;
+      }
     };
-  }, [loadAll]);
+  }, [loadAll, subscribeEvents]);
 
   useEffect(() => {
     if (!selectedRtId) {
@@ -228,8 +245,13 @@ export default function DashboardPage() {
               {selectedRtId && canOperate && (
                 <button
                   onClick={async () => {
-                    await api.sampleRuntime(selectedRtId);
-                    await loadAll();
+                    try {
+                      setError("");
+                      await api.sampleRuntime(selectedRtId);
+                      await loadAll();
+                    } catch (e) {
+                      setError(e instanceof Error ? e.message : "采样失败");
+                    }
                   }}
                   className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
                 >

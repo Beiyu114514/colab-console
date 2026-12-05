@@ -1,7 +1,30 @@
 import asyncio
 from collections import defaultdict
+from collections.abc import Coroutine
 from datetime import datetime, timezone
+import logging
 from typing import Any
+
+logger = logging.getLogger(__name__)
+
+_background_tasks: set[asyncio.Task[Any]] = set()
+
+
+def spawn_background_task(coro: Coroutine[Any, Any, Any], *, name: str = "") -> asyncio.Task[Any]:
+    """Creates a strongly-referenced background asyncio Task with exception logging."""
+    task = asyncio.create_task(coro, name=name or None)
+    _background_tasks.add(task)
+
+    def _on_done(t: asyncio.Task[Any]) -> None:
+        _background_tasks.discard(t)
+        if t.cancelled():
+            return
+        exc = t.exception()
+        if exc is not None:
+            logger.error("Background task %s failed: %s", t.get_name(), exc, exc_info=exc)
+
+    task.add_done_callback(_on_done)
+    return task
 
 
 class EventBus:
@@ -45,6 +68,9 @@ class EventBus:
             subs.discard(q)
             if not subs:
                 self._log_subscribers.pop(deployment_id, None)
+
+    def has_log_subscribers(self, deployment_id: str) -> bool:
+        return bool(self._log_subscribers.get(deployment_id))
 
     async def publish_log_line(self, deployment_id: str, line: str) -> None:
         subs = self._log_subscribers.get(deployment_id)

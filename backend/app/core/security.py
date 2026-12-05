@@ -206,11 +206,17 @@ def create_user_session(
     return raw_token, sess
 
 
-def revoke_all_user_sessions(session: Session, user_id: str) -> None:
+def revoke_all_user_sessions(
+    session: Session,
+    user_id: str,
+    exclude_token_hash: Optional[str] = None,
+) -> None:
     rows = session.exec(
         select(UserSession).where(UserSession.user_id == user_id, UserSession.revoked == False)  # noqa: E712
     ).all()
     for s in rows:
+        if exclude_token_hash and s.token_hash == exclude_token_hash:
+            continue
         s.revoked = True
         session.add(s)
     session.commit()

@@ -2,7 +2,7 @@ from datetime import timedelta
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
 from app.core.db import get_session
@@ -18,6 +18,7 @@ from app.services.runtime_service import (
     create_runtime_and_wait,
     delete_runtime_record,
     runtime_to_out,
+    runtimes_to_out,
     sync_runtimes_from_provider,
 )
 from app.services.token_refresher import refresh_single_runtime_token
@@ -27,7 +28,7 @@ router = APIRouter(prefix="/api/v1", tags=["runtimes"])
 
 class QuickExecIn(BaseModel):
     code: str
-    timeout_seconds: float = 30.0
+    timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
 
 
 @router.get("/specs", response_model=list[RuntimeSpecOut])
@@ -65,15 +66,17 @@ def list_runtimes(
     _user: User = Depends(require_viewer),
     session: Session = Depends(get_session),
 ) -> list[RuntimeOut]:
-    rows = session.exec(
-        select(RuntimeRecord)
-        .where(
-            RuntimeRecord.provider_mode == registry.mode,
-            RuntimeRecord.status != "DELETED",
-        )
-        .order_by(RuntimeRecord.created_at.desc())
-    ).all()
-    return [runtime_to_out(session, rt) for rt in rows]
+    rows = list(
+        session.exec(
+            select(RuntimeRecord)
+            .where(
+                RuntimeRecord.provider_mode == registry.mode,
+                RuntimeRecord.status != "DELETED",
+            )
+            .order_by(RuntimeRecord.created_at.desc())
+        ).all()
+    )
+    return runtimes_to_out(session, rows)
 
 
 @router.post("/runtimes/sync", response_model=list[RuntimeOut])
@@ -82,7 +85,7 @@ async def sync_runtimes(
     session: Session = Depends(get_session),
 ) -> list[RuntimeOut]:
     rows = await sync_runtimes_from_provider(session)
-    return [runtime_to_out(session, rt) for rt in rows]
+    return runtimes_to_out(session, rows)
 
 
 @router.post("/runtimes", response_model=RuntimeOut)

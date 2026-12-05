@@ -10,7 +10,7 @@ from sqlmodel import Session, select
 from app.core.config import get_settings
 from app.core.crypto import get_vault
 from app.core.db import get_engine
-from app.core.events import event_bus
+from app.core.events import event_bus, spawn_background_task
 from app.models.entities import Deployment, Project, RuntimeRecord, utcnow
 from app.models.schemas import DeploymentOut, DeployRequestIn
 from app.providers.base import ColabAPIError
@@ -22,6 +22,11 @@ from app.services.scheduler import select_or_provision_runtime
 _SCP_GIT_URL_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[A-Za-z0-9._/@~+-]+$")
 _GIT_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/@+-]+$")
 _CLOUD_BUCKET_URI_RE = re.compile(r"^(s3|gs)://[A-Za-z0-9][A-Za-z0-9._-]{1,62}(/[^\x00-\x1f\x7f]*)?$")
+
+_DEPLOY_SCHEDULE_LOCK = asyncio.Lock()
+_ACTIVE_LOG_TAILERS: set[str] = set()
+_LOG_TAIL_OFFSETS: dict[str, int] = {}
+_MAX_LOG_CHUNK_BYTES = 512 * 1024  # 512 KiB cap per log chunk read
 
 
 def _has_control_chars(value: str) -> bool:
@@ -310,19 +315,48 @@ state = {
     "health_port": health_port,
     "health_path": health_path,
 }
+state_lock = threading.Lock()
+log_lock = threading.Lock()
 
-def write_state():
-    tmp = status_path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as sf:
-        json.dump(state, sf)
-    os.replace(tmp, status_path)
+def write_state(**updates):
+    with state_lock:
+        if updates:
+            state.update(updates)
+        snapshot = dict(state)
+        tmp = f"{status_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as sf:
+            json.dump(snapshot, sf)
+        os.replace(tmp, status_path)
 
 log_fp = open(log_path, "a", encoding="utf-8", buffering=1)
 
 def log_line(msg):
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S")
-    log_fp.write(f"[{ts}] {msg}\n")
-    log_fp.flush()
+    with log_lock:
+        if not log_fp.closed:
+            log_fp.write(f"[{ts}] {msg}\n")
+            log_fp.flush()
+
+def _terminate_proc_group(proc, timeout=5):
+    if not proc or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=timeout)
+    except Exception:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
 
 write_state()
 child = None
@@ -330,18 +364,12 @@ tunnel_proc = None
 
 def _handle_term(signum, frame):
     log_line(f"[RUNNER] Received signal {signum}, stopping workload...")
-    if tunnel_proc and tunnel_proc.poll() is None:
-        tunnel_proc.terminate()
-    if child and child.poll() is None:
-        child.terminate()
-        try:
-            child.wait(timeout=5)
-        except Exception:
-            child.kill()
-    state["status"] = "STOPPED"
-    state["exit_code"] = 0
-    write_state()
-    log_fp.close()
+    _terminate_proc_group(tunnel_proc, timeout=2)
+    _terminate_proc_group(child, timeout=5)
+    write_state(status="STOPPED", exit_code=0)
+    with log_lock:
+        if not log_fp.closed:
+            log_fp.close()
     sys.exit(0)
 
 signal.signal(signal.SIGTERM, _handle_term)
@@ -359,13 +387,15 @@ def run_streaming(cmd, phase_label):
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
+        start_new_session=True,
     )
-    state["child_pid"] = child.pid
-    write_state()
+    write_state(child_pid=child.pid)
     assert child.stdout is not None
     for line in child.stdout:
-        log_fp.write(line)
-        log_fp.flush()
+        with log_lock:
+            if not log_fp.closed:
+                log_fp.write(line)
+                log_fp.flush()
     return child.wait()
 
 def start_tunnel_watcher():
@@ -381,6 +411,7 @@ def start_tunnel_watcher():
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
+            start_new_session=True,
         )
         url_re = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
         def _watch():
@@ -388,39 +419,36 @@ def start_tunnel_watcher():
             for line in tunnel_proc.stdout:
                 m = url_re.search(line)
                 if m:
-                    state["public_url"] = m.group(0)
-                    write_state()
-                    log_line(f"[TUNNEL] Public URL ready: {state['public_url']}")
+                    pub = m.group(0)
+                    write_state(public_url=pub)
+                    log_line(f"[TUNNEL] Public URL ready: {pub}")
         threading.Thread(target=_watch, daemon=True).start()
     elif is_mock:
         time.sleep(0.5)
-        state["public_url"] = f"http://127.0.0.1:{health_port}"
-        write_state()
-        log_line(f"[TUNNEL] Sandbox service endpoint exposed at {state['public_url']}")
+        pub = f"http://127.0.0.1:{health_port}"
+        write_state(public_url=pub)
+        log_line(f"[TUNNEL] Sandbox service endpoint exposed at {pub}")
 
 try:
     if install_cmd:
         rc = run_streaming(install_cmd, "BUILD")
         if rc != 0:
             log_line(f"[BUILD] Dependency installation failed with exit code {rc}")
-            state["status"] = "FAILED"
-            state["exit_code"] = rc
-            write_state()
+            write_state(status="FAILED", exit_code=rc)
             sys.exit(rc)
 
-    state["status"] = "RUNNING"
-    write_state()
+    write_state(status="RUNNING")
     threading.Thread(target=start_tunnel_watcher, daemon=True).start()
 
     rc = run_streaming(start_cmd, "RUN")
-    if tunnel_proc and tunnel_proc.poll() is None:
-        tunnel_proc.terminate()
-    state["exit_code"] = rc
-    state["status"] = "SUCCEEDED" if rc == 0 else "FAILED"
-    write_state()
-    log_line(f"[RUNNER] Process exited with code {rc} -> status={state['status']}")
+    _terminate_proc_group(tunnel_proc, timeout=2)
+    final_status = "SUCCEEDED" if rc == 0 else "FAILED"
+    write_state(exit_code=rc, status=final_status)
+    log_line(f"[RUNNER] Process exited with code {rc} -> status={final_status}")
 finally:
-    log_fp.close()
+    with log_lock:
+        if not log_fp.closed:
+            log_fp.close()
 """
 
 
@@ -503,32 +531,33 @@ async def deploy_project(
     validate_health_port(project.health_port)
     validate_health_path(project.health_path)
 
-    rt, reason = await select_or_provision_runtime(
-        session=session,
-        project=project,
-        explicit_runtime_id=req.runtime_id,
-        force_new=req.force_new_runtime,
-    )
-    if rt.provider_mode == "mock" and not get_settings().allow_mock_local_exec:
-        raise ColabAPIError(
-            "Local workload deployment in mock mode is disabled. "
-            "Set ALLOW_MOCK_LOCAL_EXEC=true only in trusted local development environments.",
-            status_code=403,
-            reason="MOCK_LOCAL_EXEC_DISABLED",
+    async with _DEPLOY_SCHEDULE_LOCK:
+        rt, reason = await select_or_provision_runtime(
+            session=session,
+            project=project,
+            explicit_runtime_id=req.runtime_id,
+            force_new=req.force_new_runtime,
         )
+        if rt.provider_mode == "mock" and not get_settings().allow_mock_local_exec:
+            raise ColabAPIError(
+                "Local workload deployment in mock mode is disabled. "
+                "Set ALLOW_MOCK_LOCAL_EXEC=true only in trusted local development environments.",
+                status_code=403,
+                reason="MOCK_LOCAL_EXEC_DISABLED",
+            )
 
-    dep = Deployment(
-        project_id=project.id,
-        runtime_id=rt.id,
-        status="SYNCING",
-        trigger_reason=f"{req.trigger_reason} ({reason})",
-    )
-    paths = _runtime_paths(rt.provider_mode, rt.resource_name, project.slug, dep.id)
-    dep.workdir = paths["os_workdir"]
-    dep.log_path = paths["j_log"]
-    session.add(dep)
-    session.commit()
-    session.refresh(dep)
+        dep = Deployment(
+            project_id=project.id,
+            runtime_id=rt.id,
+            status="SYNCING",
+            trigger_reason=f"{req.trigger_reason} ({reason})",
+        )
+        paths = _runtime_paths(rt.provider_mode, rt.resource_name, project.slug, dep.id)
+        dep.workdir = paths["os_workdir"]
+        dep.log_path = paths["j_log"]
+        session.add(dep)
+        session.commit()
+        session.refresh(dep)
 
     await event_bus.publish_global(
         "deployment_updated",
@@ -540,7 +569,10 @@ async def deploy_project(
         },
     )
 
-    asyncio.create_task(_execute_deployment_pipeline(dep.id, req.restore_checkpoint))
+    spawn_background_task(
+        _execute_deployment_pipeline(dep.id, req.restore_checkpoint),
+        name=f"deploy-{dep.id}",
+    )
     return dep
 
 
@@ -665,8 +697,9 @@ async def _execute_deployment_pipeline(deployment_id: str, restore_checkpoint: b
                 f"[CONTROL] Workload started (runner PID={dep.pid}). Streaming logs...\n",
             )
 
-            # Trigger an immediate telemetry probe & start background log tailing
-            asyncio.create_task(_tail_deployment_logs(dep.id))
+            # Trigger an immediate telemetry probe & start on-demand log tailing if viewers are listening
+            if event_bus.has_log_subscribers(dep.id):
+                ensure_log_tailer(dep.id, start_offset=0)
             await asyncio.sleep(0.8)
             await sample_runtime(session, rt)
 
@@ -697,6 +730,7 @@ async def read_deployment_log_chunk(
     session: Session,
     dep: Deployment,
     offset: int = 0,
+    max_bytes: int = _MAX_LOG_CHUNK_BYTES,
 ) -> tuple[str, int]:
     rt = session.get(RuntimeRecord, dep.runtime_id)
     if not rt or rt.status == "DELETED":
@@ -704,47 +738,92 @@ async def read_deployment_log_chunk(
     jupyter = registry.get_jupyter(rt.provider_mode)
     conn = build_runtime_connection(rt)
     try:
-        status_code, _headers, stream = await jupyter.download_file_stream(
+        range_hdr = f"bytes={offset}-{offset + max_bytes - 1}" if offset > 0 else f"bytes=-{max_bytes}"
+        status_code, headers, stream = await jupyter.download_file_stream(
             conn,
             dep.log_path,
-            range_header=f"bytes={offset}-" if offset > 0 else None,
+            range_header=range_hdr,
         )
         chunks: list[bytes] = []
+        total_read = 0
         async for b in stream:
-            chunks.append(b)
+            if total_read >= max_bytes:
+                break
+            take = b[: max_bytes - total_read]
+            chunks.append(take)
+            total_read += len(take)
         raw = b"".join(chunks)
-        if status_code == 200 and offset > 0:
-            raw = raw[offset:]
-        return raw.decode("utf-8", errors="replace"), offset + len(raw)
-    except ColabAPIError:
+
+        if status_code == 206:
+            content_range = headers.get("content-range", "")
+            # e.g. "bytes 1024-2047/2048"
+            if "/" in content_range:
+                range_part = content_range.split(" ", 1)[-1].split("/", 1)[0]
+                if "-" in range_part:
+                    try:
+                        end_byte = int(range_part.split("-", 1)[1])
+                        return raw.decode("utf-8", errors="replace"), end_byte + 1
+                    except ValueError:
+                        pass
+            return raw.decode("utf-8", errors="replace"), offset + len(raw)
+
+        # Fallback if upstream ignored Range and returned full 200
+        if offset > 0:
+            sliced = raw[offset : offset + max_bytes]
+            return sliced.decode("utf-8", errors="replace"), offset + len(sliced)
+        if len(raw) > max_bytes:
+            return raw[-max_bytes:].decode("utf-8", errors="replace"), len(raw)
+        return raw.decode("utf-8", errors="replace"), len(raw)
+    except ColabAPIError as exc:
+        if exc.status_code == 416:
+            return "", offset
         return "", offset
 
 
-async def _tail_deployment_logs(deployment_id: str) -> None:
-    """Polls the runtime log file incrementally and broadcasts lines to SSE subscribers."""
-    offset = 0
-    idle_cycles = 0
-    while idle_cycles < 1800:  # up to ~30 min active tailing
-        with Session(get_engine()) as session:
-            dep = session.get(Deployment, deployment_id)
-            if not dep:
-                return
-            text, new_offset = await read_deployment_log_chunk(session, dep, offset)
-            if text:
-                offset = new_offset
-                idle_cycles = 0
-                for line in text.splitlines(keepends=True):
-                    await event_bus.publish_log_line(deployment_id, line)
-            else:
-                idle_cycles += 1
+def ensure_log_tailer(deployment_id: str, start_offset: int = 0) -> None:
+    """Starts an on-demand log tailer only while active SSE subscribers exist."""
+    prev = _LOG_TAIL_OFFSETS.get(deployment_id, 0)
+    if start_offset > prev:
+        _LOG_TAIL_OFFSETS[deployment_id] = start_offset
+    if deployment_id in _ACTIVE_LOG_TAILERS:
+        return
+    _ACTIVE_LOG_TAILERS.add(deployment_id)
+    spawn_background_task(_tail_deployment_logs(deployment_id), name=f"tail-{deployment_id}")
 
-            if dep.status in ("SUCCEEDED", "FAILED", "STOPPED", "LOST"):
-                # Do one final drain then stop
-                final_text, _ = await read_deployment_log_chunk(session, dep, offset)
-                for line in final_text.splitlines(keepends=True):
-                    await event_bus.publish_log_line(deployment_id, line)
-                return
-        await asyncio.sleep(1.0)
+
+async def _tail_deployment_logs(deployment_id: str) -> None:
+    """Polls the runtime log file incrementally ONLY while viewers are subscribed."""
+    try:
+        offset = _LOG_TAIL_OFFSETS.get(deployment_id, 0)
+        idle_cycles = 0
+        while idle_cycles < 1800 and event_bus.has_log_subscribers(deployment_id):
+            offset = max(offset, _LOG_TAIL_OFFSETS.get(deployment_id, 0))
+            with Session(get_engine()) as session:
+                dep = session.get(Deployment, deployment_id)
+                if not dep:
+                    return
+                text, new_offset = await read_deployment_log_chunk(session, dep, offset)
+                if text:
+                    offset = new_offset
+                    _LOG_TAIL_OFFSETS[deployment_id] = offset
+                    idle_cycles = 0
+                    for line in text.splitlines(keepends=True):
+                        await event_bus.publish_log_line(deployment_id, line)
+                else:
+                    idle_cycles += 1
+
+                if dep.status in ("SUCCEEDED", "FAILED", "STOPPED", "LOST"):
+                    final_text, final_offset = await read_deployment_log_chunk(session, dep, offset)
+                    if final_text:
+                        _LOG_TAIL_OFFSETS[deployment_id] = final_offset
+                        for line in final_text.splitlines(keepends=True):
+                            await event_bus.publish_log_line(deployment_id, line)
+                    return
+            await asyncio.sleep(1.0)
+    finally:
+        _ACTIVE_LOG_TAILERS.discard(deployment_id)
+        if not event_bus.has_log_subscribers(deployment_id):
+            _LOG_TAIL_OFFSETS.pop(deployment_id, None)
 
 
 async def stop_deployment(session: Session, dep: Deployment) -> Deployment:

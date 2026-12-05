@@ -120,6 +120,10 @@ export default function ProjectsPage() {
       });
       setName("");
       setDescription("");
+      setRepoUrl("");
+      setCheckpointDir("");
+      setCheckpointUri("");
+      setEnvText("");
       setShowCreate(false);
       await load();
     } catch (err) {
@@ -282,8 +286,13 @@ export default function ProjectsPage() {
                   <button
                     onClick={async () => {
                       if (!confirm(`确认删除项目 ${p.name}？`)) return;
-                      await api.deleteProject(p.id);
-                      await load();
+                      try {
+                        setError("");
+                        await api.deleteProject(p.id);
+                        await load();
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : "删除项目失败");
+                      }
                     }}
                     className="rounded border border-rose-500/30 p-1.5 text-rose-400 hover:bg-rose-500/10"
                     title="删除项目"

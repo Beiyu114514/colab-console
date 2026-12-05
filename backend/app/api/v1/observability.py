@@ -4,7 +4,7 @@ import json
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel
-from sqlalchemy import update
+from sqlalchemy import func, or_, update
 from sqlmodel import Session, select
 from sse_starlette.sse import EventSourceResponse
 
@@ -31,33 +31,65 @@ def get_dashboard_summary(
     _user: User = Depends(require_viewer),
     session: Session = Depends(get_session),
 ) -> DashboardSummaryOut:
-    runtimes = session.exec(
-        select(RuntimeRecord).where(
-            RuntimeRecord.provider_mode == registry.mode,
-            RuntimeRecord.status != "DELETED",
-        )
-    ).all()
+    mode = registry.mode
+    runtimes = list(
+        session.exec(
+            select(RuntimeRecord).where(
+                RuntimeRecord.provider_mode == mode,
+                RuntimeRecord.status != "DELETED",
+            )
+        ).all()
+    )
     ready_runtimes = [r for r in runtimes if r.status == "READY"]
-    projects = session.exec(select(Project)).all()
-    running_deps = session.exec(
-        select(Deployment).where(
-            Deployment.status.in_(["SYNCING", "BUILDING", "RUNNING"])  # type: ignore[attr-defined]
+    mode_rt_ids = [r.id for r in runtimes]
+    ready_rt_ids = [r.id for r in ready_runtimes]
+
+    total_projects = int(session.exec(select(func.count(Project.id))).one() or 0)
+
+    mode_all_rt_ids_subq = select(RuntimeRecord.id).where(RuntimeRecord.provider_mode == mode)
+    active_alerts_24h = int(
+        session.exec(
+            select(func.count(AlertEvent.id)).where(
+                AlertEvent.created_at >= utcnow() - timedelta(hours=24),
+                or_(
+                    AlertEvent.runtime_id.is_(None),  # type: ignore[union-attr]
+                    AlertEvent.runtime_id.in_(mode_all_rt_ids_subq),  # type: ignore[attr-defined]
+                ),
+            )
+        ).one()
+        or 0
+    )
+
+    if mode_rt_ids:
+        running_deployments = int(
+            session.exec(
+                select(func.count(Deployment.id)).where(
+                    Deployment.runtime_id.in_(mode_rt_ids),  # type: ignore[attr-defined]
+                    Deployment.status.in_(["SYNCING", "BUILDING", "RUNNING"]),  # type: ignore[attr-defined]
+                )
+            ).one()
+            or 0
         )
-    ).all()
-    recent_alerts = session.exec(
-        select(AlertEvent).where(AlertEvent.created_at >= utcnow() - timedelta(hours=24))
-    ).all()
+    else:
+        running_deployments = 0
 
     utils: list[float] = []
     vram_used = 0.0
     vram_total = 0.0
-    for rt in ready_runtimes:
-        m = session.exec(
-            select(MetricSample)
-            .where(MetricSample.runtime_id == rt.id)
-            .order_by(MetricSample.ts.desc())
-        ).first()
-        if m:
+    if ready_rt_ids:
+        latest_subq = (
+            select(
+                MetricSample.runtime_id,
+                func.max(MetricSample.id).label("max_id"),
+            )
+            .where(MetricSample.runtime_id.in_(ready_rt_ids))  # type: ignore[attr-defined]
+            .group_by(MetricSample.runtime_id)
+            .subquery()
+        )
+        latest_metrics = session.exec(
+            select(MetricSample).join(latest_subq, MetricSample.id == latest_subq.c.max_id)
+        ).all()
+        for m in latest_metrics:
             if m.gpu_mem_total_mb > 0:
                 utils.append(m.gpu_util_pct)
                 vram_used += m.gpu_mem_used_mb
@@ -67,9 +99,9 @@ def get_dashboard_summary(
     return DashboardSummaryOut(
         total_runtimes=len(runtimes),
         ready_runtimes=len(ready_runtimes),
-        total_projects=len(projects),
-        running_deployments=len(running_deps),
-        active_alerts_24h=len(recent_alerts),
+        total_projects=total_projects,
+        running_deployments=running_deployments,
+        active_alerts_24h=active_alerts_24h,
         avg_gpu_util_pct=avg_gpu,
         total_vram_used_mb=round(vram_used, 1),
         total_vram_total_mb=round(vram_total, 1),

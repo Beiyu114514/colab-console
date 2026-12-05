@@ -46,11 +46,16 @@ function TerminalContent() {
 
   useEffect(() => {
     if (!canOperate) return;
-    api.listRuntimes().then((rts) => {
-      const ready = rts.filter((r) => r.status === "READY");
-      setRuntimes(ready);
-      setRtId((prev) => (prev && ready.some((r) => r.id === prev) ? prev : ready[0]?.id || ""));
-    });
+    api
+      .listRuntimes()
+      .then((rts) => {
+        const ready = rts.filter((r) => r.status === "READY");
+        setRuntimes(ready);
+        setRtId((prev) => (prev && ready.some((r) => r.id === prev) ? prev : ready[0]?.id || ""));
+      })
+      .catch(() => {
+        setRuntimes([]);
+      });
   }, [canOperate]);
 
   if (!canOperate) {

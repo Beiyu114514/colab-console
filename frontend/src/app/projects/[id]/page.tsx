@@ -65,21 +65,30 @@ export default function ProjectDetailPage() {
   const activeDep = deployments.find((d) => d.id === selectedDepId) || null;
   const activeDepSafeUrl = safeExternalHttpUrl(activeDep?.public_url);
 
-  // Live SSE log streaming for selected deployment
+  // Live SSE log streaming for selected deployment (bounded buffer & reset on reconnect)
   useEffect(() => {
     if (!selectedDepId) {
       setLogs("");
       return;
     }
+    const MAX_LOG_CHARS = 512 * 1024;
+    const capTail = (text: string) =>
+      text.length > MAX_LOG_CHARS ? text.slice(-MAX_LOG_CHARS) : text;
+
     setLogs("");
     const es = new EventSource(sseUrl(`/api/v1/deployments/${selectedDepId}/logs/stream`), {
       withCredentials: true,
     });
     es.addEventListener("log", (ev) => {
       try {
-        const parsed = JSON.parse((ev as MessageEvent).data);
-        if (parsed.text) {
-          setLogs((prev) => prev + parsed.text);
+        const parsed = JSON.parse((ev as MessageEvent).data) as {
+          text?: string;
+          reset?: boolean;
+        };
+        if (parsed.reset) {
+          setLogs(capTail(parsed.text || ""));
+        } else if (parsed.text) {
+          setLogs((prev) => capTail(prev + parsed.text));
         }
       } catch {
         // ignore malformed chunk

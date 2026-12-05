@@ -39,5 +39,9 @@ class ProviderRegistry:
         target = mode or self._mode
         return self.live_jupyter if target == "live" else self.mock_jupyter
 
+    async def aclose(self) -> None:
+        await self.live_control.aclose()
+        await self.live_jupyter.aclose()
+
 
 registry = ProviderRegistry()

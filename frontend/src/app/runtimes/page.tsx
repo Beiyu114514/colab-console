@@ -59,13 +59,20 @@ export default function RuntimesPage() {
 
   // Create form state
   const [displayName, setDisplayName] = useState("");
-  const [selectedSpecIdx, setSelectedSpecIdx] = useState(2); // T4 default
+  const [selectedSpecIdx, setSelectedSpecIdx] = useState<number>(-1);
 
   const load = useCallback(async () => {
     try {
       const [rts, sps] = await Promise.all([api.listRuntimes(), api.listSpecs()]);
       setRuntimes(rts);
       setSpecs(sps);
+      setSelectedSpecIdx((prev) => {
+        if (prev >= 0 && prev < sps.length && sps[prev]?.eligible) return prev;
+        const t4Idx = sps.findIndex((s) => s.eligible && s.accelerator === "T4");
+        if (t4Idx >= 0) return t4Idx;
+        const firstEligible = sps.findIndex((s) => s.eligible);
+        return firstEligible >= 0 ? firstEligible : 0;
+      });
       setError("");
     } catch (e) {
       setError(e instanceof Error ? e.message : "加载算力池失败");
@@ -266,8 +273,13 @@ export default function RuntimesPage() {
                             {canOperate && (
                             <button
                               onClick={async () => {
-                                await api.killKernel(rt.id, k.id);
-                                await loadKernels(rt.id);
+                                try {
+                                  setError("");
+                                  await api.killKernel(rt.id, k.id);
+                                  await loadKernels(rt.id);
+                                } catch (err) {
+                                  setError(err instanceof Error ? err.message : "终止 Kernel 失败");
+                                }
                               }}
                               className="text-rose-400 hover:underline"
                             >
@@ -314,9 +326,12 @@ export default function RuntimesPage() {
                   <button
                     onClick={async () => {
                       setBusyId(rt.id);
+                      setError("");
                       try {
                         await api.refreshRuntimeToken(rt.id);
                         await load();
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : "续签 Token 失败");
                       } finally {
                         setBusyId("");
                       }
@@ -333,8 +348,13 @@ export default function RuntimesPage() {
                       if (!confirm(`确认永久销毁运行时 ${rt.display_name} 及上面的临时文件？`)) {
                         return;
                       }
-                      await api.deleteRuntime(rt.id);
-                      await load();
+                      setError("");
+                      try {
+                        await api.deleteRuntime(rt.id);
+                        await load();
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : "销毁运行时失败");
+                      }
                     }}
                     className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-rose-300 hover:bg-rose-500/20"
                   >

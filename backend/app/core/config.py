@@ -2,6 +2,7 @@ from functools import lru_cache
 import ipaddress
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -62,11 +63,15 @@ class Settings(BaseSettings):
 
     @property
     def allowed_origins(self) -> list[str]:
-        origins = [
-            self.frontend_url.rstrip("/"),
-            "http://localhost:3000",
-            "http://127.0.0.1:3000",
-        ]
+        fe = self.frontend_url.strip().rstrip("/")
+        origins: list[str] = []
+        if fe:
+            origins.append(fe)
+        fe_host = (urlsplit(fe).hostname or "").lower()
+        if fe_host in ("localhost", "127.0.0.1", "::1", ""):
+            for local_origin in ("http://localhost:3000", "http://127.0.0.1:3000"):
+                if local_origin not in origins:
+                    origins.append(local_origin)
         for raw in self.cors_allow_origins.split(","):
             item = raw.strip().rstrip("/")
             if item and item not in origins:
