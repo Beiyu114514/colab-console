@@ -39,6 +39,19 @@ def _encode_jupyter_path(clean_path: str) -> str:
     return "/".join(quote(seg, safe="") for seg in clean_path.split("/"))
 
 
+def _validate_jupyter_id(raw_id: str, label: str = "identifier") -> str:
+    clean = (raw_id or "").strip()
+    if (
+        not clean
+        or clean in (".", "..")
+        or "/" in clean
+        or "\\" in clean
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean)
+    ):
+        raise ColabAPIError(f"Invalid Jupyter {label}.", status_code=400, reason="INVALID_IDENTIFIER")
+    return clean
+
+
 def _to_ws_url(http_url: str) -> str:
     url = http_url.rstrip("/")
     if url.startswith("https://"):
@@ -127,7 +140,8 @@ class LiveJupyterProxyProvider(JupyterProxyProvider):
         return await self._req(conn, "POST", "/api/kernels", json_body={"name": name})
 
     async def delete_kernel(self, conn: RuntimeConnection, kernel_id: str) -> None:
-        await self._req(conn, "DELETE", f"/api/kernels/{quote(kernel_id, safe='')}")
+        kid = _validate_jupyter_id(kernel_id, "kernel_id")
+        await self._req(conn, "DELETE", f"/api/kernels/{quote(kid, safe='')}")
 
     async def list_sessions(self, conn: RuntimeConnection) -> list[dict[str, Any]]:
         data = await self._req(conn, "GET", "/api/sessions")
@@ -149,7 +163,8 @@ class LiveJupyterProxyProvider(JupyterProxyProvider):
         return await self._req(conn, "POST", "/api/sessions", json_body=body)
 
     async def delete_session(self, conn: RuntimeConnection, session_id: str) -> None:
-        await self._req(conn, "DELETE", f"/api/sessions/{quote(session_id, safe='')}")
+        sid = _validate_jupyter_id(session_id, "session_id")
+        await self._req(conn, "DELETE", f"/api/sessions/{quote(sid, safe='')}")
 
     async def execute_python(
         self,
@@ -164,10 +179,11 @@ class LiveJupyterProxyProvider(JupyterProxyProvider):
             k = await self.create_kernel(conn)
             kid = k["id"]
             created_ephemeral = True
+        kid = _validate_jupyter_id(str(kid), "kernel_id")
 
         msg_id = uuid.uuid4().hex
         session_id = uuid.uuid4().hex
-        ws_url = f"{_to_ws_url(conn.proxy_url)}/api/kernels/{quote(str(kid), safe='')}/channels?session_id={session_id}"
+        ws_url = f"{_to_ws_url(conn.proxy_url)}/api/kernels/{quote(kid, safe='')}/channels?session_id={session_id}"
         req_msg = {
             "header": {
                 "msg_id": msg_id,

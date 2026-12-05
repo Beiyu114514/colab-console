@@ -102,6 +102,8 @@ class Settings(BaseSettings):
             addr = ipaddress.ip_address(ip_str.strip())
         except ValueError:
             return False
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
         return any(addr in net for net in self.trusted_proxy_networks)
 
     @property

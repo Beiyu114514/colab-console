@@ -1,9 +1,11 @@
 import asyncio
+import contextlib
 import json
 from pathlib import Path, PurePosixPath
 import re
 from typing import Optional
 from urllib.parse import urlparse
+import weakref
 
 from sqlmodel import Session, select
 
@@ -13,7 +15,7 @@ from app.core.db import get_engine
 from app.core.events import event_bus, spawn_background_task
 from app.models.entities import Deployment, Project, RuntimeRecord, utcnow
 from app.models.schemas import DeploymentOut, DeployRequestIn
-from app.providers.base import ColabAPIError
+from app.providers.base import ColabAPIError, RuntimeConnection
 from app.providers.registry import registry
 from app.services.alert_service import trigger_alert
 from app.services.monitor import build_runtime_connection, sample_runtime, sanitize_public_url
@@ -23,10 +25,20 @@ _SCP_GIT_URL_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[A-Za-z0-9._/@~+-
 _GIT_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/@+-]+$")
 _CLOUD_BUCKET_URI_RE = re.compile(r"^(s3|gs)://[A-Za-z0-9][A-Za-z0-9._-]{1,62}(/[^\x00-\x1f\x7f]*)?$")
 
-_DEPLOY_SCHEDULE_LOCK = asyncio.Lock()
+_DEPLOY_SCHEDULE_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
 _ACTIVE_LOG_TAILERS: set[str] = set()
 _LOG_TAIL_OFFSETS: dict[str, int] = {}
 _MAX_LOG_CHUNK_BYTES = 512 * 1024  # 512 KiB cap per log chunk read
+_MAX_200_FALLBACK_READ_BYTES = 16 * 1024 * 1024  # 16 MiB cap when upstream ignores Range
+
+
+def _get_deploy_schedule_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _DEPLOY_SCHEDULE_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _DEPLOY_SCHEDULE_LOCKS[loop] = lock
+    return lock
 
 
 def _has_control_chars(value: str) -> bool:
@@ -154,6 +166,18 @@ def validate_checkpoint_target_uri(target_uri: Optional[str]) -> str:
         if ".." in parts:
             raise ColabAPIError(
                 "checkpoint_target_uri must not contain path traversal segments ('..').",
+                status_code=400,
+                reason="INVALID_CHECKPOINT_TARGET",
+            )
+        if parts[:2] == ("/", "content") and len(parts) < 3:
+            raise ColabAPIError(
+                "checkpoint_target_uri under /content/ must include a subdirectory name.",
+                status_code=400,
+                reason="INVALID_CHECKPOINT_TARGET",
+            )
+        if parts[:3] == ("/", "tmp", "colab_checkpoints") and len(parts) < 4:
+            raise ColabAPIError(
+                "checkpoint_target_uri under /tmp/colab_checkpoints/ must include a subdirectory name.",
                 status_code=400,
                 reason="INVALID_CHECKPOINT_TARGET",
             )
@@ -361,22 +385,44 @@ def _terminate_proc_group(proc, timeout=5):
 write_state()
 child = None
 tunnel_proc = None
+stop_requested = False
+stop_signal_num = 0
+
+def _signal_proc_group(proc, sig):
+    if not proc or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, sig)
+    except OSError:
+        try:
+            proc.send_signal(sig)
+        except OSError:
+            pass
 
 def _handle_term(signum, frame):
-    log_line(f"[RUNNER] Received signal {signum}, stopping workload...")
+    global stop_requested, stop_signal_num
+    # Lock-free & non-reentrant: never acquire state_lock/log_lock inside a signal handler.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    stop_signal_num = signum
+    stop_requested = True
+    _signal_proc_group(tunnel_proc, signal.SIGTERM)
+    _signal_proc_group(child, signal.SIGTERM)
+
+def _stop_watchdog():
+    while not stop_requested:
+        time.sleep(0.15)
     _terminate_proc_group(tunnel_proc, timeout=2)
     _terminate_proc_group(child, timeout=5)
-    write_state(status="STOPPED", exit_code=0)
-    with log_lock:
-        if not log_fp.closed:
-            log_fp.close()
-    sys.exit(0)
 
 signal.signal(signal.SIGTERM, _handle_term)
 signal.signal(signal.SIGINT, _handle_term)
+threading.Thread(target=_stop_watchdog, daemon=True).start()
 
 def run_streaming(cmd, phase_label):
     global child
+    if stop_requested:
+        return 0
     log_line(f"[{phase_label}] $ {cmd}")
     child = subprocess.Popen(
         cmd,
@@ -390,12 +436,16 @@ def run_streaming(cmd, phase_label):
         start_new_session=True,
     )
     write_state(child_pid=child.pid)
+    if stop_requested:
+        _signal_proc_group(child, signal.SIGTERM)
     assert child.stdout is not None
     for line in child.stdout:
         with log_lock:
             if not log_fp.closed:
                 log_fp.write(line)
                 log_fp.flush()
+        if stop_requested:
+            break
     return child.wait()
 
 def start_tunnel_watcher():
@@ -432,16 +482,34 @@ def start_tunnel_watcher():
 try:
     if install_cmd:
         rc = run_streaming(install_cmd, "BUILD")
+        if stop_requested:
+            _terminate_proc_group(tunnel_proc, timeout=2)
+            _terminate_proc_group(child, timeout=5)
+            log_line(f"[RUNNER] Received signal {stop_signal_num}, stopping workload...")
+            write_state(status="STOPPED", exit_code=0)
+            sys.exit(0)
         if rc != 0:
             log_line(f"[BUILD] Dependency installation failed with exit code {rc}")
             write_state(status="FAILED", exit_code=rc)
             sys.exit(rc)
+
+    if stop_requested:
+        _terminate_proc_group(tunnel_proc, timeout=2)
+        _terminate_proc_group(child, timeout=5)
+        log_line(f"[RUNNER] Received signal {stop_signal_num}, stopping workload...")
+        write_state(status="STOPPED", exit_code=0)
+        sys.exit(0)
 
     write_state(status="RUNNING")
     threading.Thread(target=start_tunnel_watcher, daemon=True).start()
 
     rc = run_streaming(start_cmd, "RUN")
     _terminate_proc_group(tunnel_proc, timeout=2)
+    if stop_requested:
+        _terminate_proc_group(child, timeout=5)
+        log_line(f"[RUNNER] Received signal {stop_signal_num}, stopping workload...")
+        write_state(status="STOPPED", exit_code=0)
+        sys.exit(0)
     final_status = "SUCCEEDED" if rc == 0 else "FAILED"
     write_state(exit_code=rc, status=final_status)
     log_line(f"[RUNNER] Process exited with code {rc} -> status={final_status}")
@@ -531,7 +599,10 @@ async def deploy_project(
     validate_health_port(project.health_port)
     validate_health_path(project.health_path)
 
-    async with _DEPLOY_SCHEDULE_LOCK:
+    lock_cm: contextlib.AbstractAsyncContextManager[object] = (
+        contextlib.nullcontext() if req.runtime_id else _get_deploy_schedule_lock()
+    )
+    async with lock_cm:
         rt, reason = await select_or_provision_runtime(
             session=session,
             project=project,
@@ -726,6 +797,95 @@ async def _execute_deployment_pipeline(deployment_id: str, restore_checkpoint: b
             )
 
 
+async def read_deployment_log_chunk_from_connection(
+    provider_mode: str,
+    conn: RuntimeConnection,
+    log_path: str,
+    offset: int = 0,
+    max_bytes: int = _MAX_LOG_CHUNK_BYTES,
+) -> tuple[str, int]:
+    jupyter = registry.get_jupyter(provider_mode)
+    try:
+        range_hdr = f"bytes={offset}-{offset + max_bytes - 1}" if offset > 0 else f"bytes=-{max_bytes}"
+        status_code, headers, stream = await jupyter.download_file_stream(
+            conn,
+            log_path,
+            range_header=range_hdr,
+        )
+        async with contextlib.aclosing(stream):
+            if status_code == 206:
+                chunks: list[bytes] = []
+                total_read = 0
+                async for b in stream:
+                    if total_read >= max_bytes:
+                        break
+                    take = b[: max_bytes - total_read]
+                    chunks.append(take)
+                    total_read += len(take)
+                raw = b"".join(chunks)
+                content_range = headers.get("content-range", "")
+                # e.g. "bytes 1024-2047/2048"
+                if "/" in content_range:
+                    range_part = content_range.split(" ", 1)[-1].split("/", 1)[0]
+                    if "-" in range_part:
+                        try:
+                            start_str, end_str = range_part.split("-", 1)
+                            start_byte = int(start_str)
+                            end_byte = int(end_str)
+                            next_off = min(end_byte + 1, start_byte + len(raw))
+                            return raw.decode("utf-8", errors="replace"), next_off
+                        except ValueError:
+                            pass
+                return raw.decode("utf-8", errors="replace"), offset + len(raw)
+
+            # Fallback if upstream ignored Range and returned full 200 OK
+            if offset > 0:
+                skipped = 0
+                collected: list[bytes] = []
+                collected_len = 0
+                async for b in stream:
+                    if not b:
+                        continue
+                    if skipped < offset:
+                        need_skip = offset - skipped
+                        if len(b) <= need_skip:
+                            skipped += len(b)
+                            continue
+                        b = b[need_skip:]
+                        skipped = offset
+                    remaining = max_bytes - collected_len
+                    if remaining <= 0:
+                        break
+                    take = b[:remaining]
+                    collected.append(take)
+                    collected_len += len(take)
+                    if collected_len >= max_bytes:
+                        break
+                raw = b"".join(collected)
+                return raw.decode("utf-8", errors="replace"), offset + len(raw)
+
+            # offset == 0 on 200 OK: keep a rolling tail of the last max_bytes bytes
+            tail = bytearray()
+            total_streamed = 0
+            async for b in stream:
+                if not b:
+                    continue
+                total_streamed += len(b)
+                if len(b) >= max_bytes:
+                    tail = bytearray(b[-max_bytes:])
+                else:
+                    tail.extend(b)
+                    if len(tail) > max_bytes:
+                        del tail[: len(tail) - max_bytes]
+                if total_streamed >= _MAX_200_FALLBACK_READ_BYTES:
+                    break
+            return bytes(tail).decode("utf-8", errors="replace"), total_streamed
+    except ColabAPIError as exc:
+        if exc.status_code == 416:
+            return "", offset
+        return "", offset
+
+
 async def read_deployment_log_chunk(
     session: Session,
     dep: Deployment,
@@ -735,58 +895,22 @@ async def read_deployment_log_chunk(
     rt = session.get(RuntimeRecord, dep.runtime_id)
     if not rt or rt.status == "DELETED":
         return "", offset
-    jupyter = registry.get_jupyter(rt.provider_mode)
     conn = build_runtime_connection(rt)
-    try:
-        range_hdr = f"bytes={offset}-{offset + max_bytes - 1}" if offset > 0 else f"bytes=-{max_bytes}"
-        status_code, headers, stream = await jupyter.download_file_stream(
-            conn,
-            dep.log_path,
-            range_header=range_hdr,
-        )
-        chunks: list[bytes] = []
-        total_read = 0
-        async for b in stream:
-            if total_read >= max_bytes:
-                break
-            take = b[: max_bytes - total_read]
-            chunks.append(take)
-            total_read += len(take)
-        raw = b"".join(chunks)
-
-        if status_code == 206:
-            content_range = headers.get("content-range", "")
-            # e.g. "bytes 1024-2047/2048"
-            if "/" in content_range:
-                range_part = content_range.split(" ", 1)[-1].split("/", 1)[0]
-                if "-" in range_part:
-                    try:
-                        end_byte = int(range_part.split("-", 1)[1])
-                        return raw.decode("utf-8", errors="replace"), end_byte + 1
-                    except ValueError:
-                        pass
-            return raw.decode("utf-8", errors="replace"), offset + len(raw)
-
-        # Fallback if upstream ignored Range and returned full 200
-        if offset > 0:
-            sliced = raw[offset : offset + max_bytes]
-            return sliced.decode("utf-8", errors="replace"), offset + len(sliced)
-        if len(raw) > max_bytes:
-            return raw[-max_bytes:].decode("utf-8", errors="replace"), len(raw)
-        return raw.decode("utf-8", errors="replace"), len(raw)
-    except ColabAPIError as exc:
-        if exc.status_code == 416:
-            return "", offset
-        return "", offset
+    return await read_deployment_log_chunk_from_connection(
+        rt.provider_mode,
+        conn,
+        dep.log_path,
+        offset=offset,
+        max_bytes=max_bytes,
+    )
 
 
 def ensure_log_tailer(deployment_id: str, start_offset: int = 0) -> None:
     """Starts an on-demand log tailer only while active SSE subscribers exist."""
-    prev = _LOG_TAIL_OFFSETS.get(deployment_id, 0)
-    if start_offset > prev:
-        _LOG_TAIL_OFFSETS[deployment_id] = start_offset
     if deployment_id in _ACTIVE_LOG_TAILERS:
+        # Never fast-forward an already-running tailer's offset or existing viewers lose lines.
         return
+    _LOG_TAIL_OFFSETS[deployment_id] = max(0, start_offset)
     _ACTIVE_LOG_TAILERS.add(deployment_id)
     spawn_background_task(_tail_deployment_logs(deployment_id), name=f"tail-{deployment_id}")
 
@@ -797,33 +921,45 @@ async def _tail_deployment_logs(deployment_id: str) -> None:
         offset = _LOG_TAIL_OFFSETS.get(deployment_id, 0)
         idle_cycles = 0
         while idle_cycles < 1800 and event_bus.has_log_subscribers(deployment_id):
-            offset = max(offset, _LOG_TAIL_OFFSETS.get(deployment_id, 0))
             with Session(get_engine()) as session:
                 dep = session.get(Deployment, deployment_id)
                 if not dep:
                     return
-                text, new_offset = await read_deployment_log_chunk(session, dep, offset)
-                if text:
-                    offset = new_offset
-                    _LOG_TAIL_OFFSETS[deployment_id] = offset
-                    idle_cycles = 0
-                    for line in text.splitlines(keepends=True):
-                        await event_bus.publish_log_line(deployment_id, line)
-                else:
-                    idle_cycles += 1
+                rt = session.get(RuntimeRecord, dep.runtime_id)
+                dep_status = dep.status
+                log_path = dep.log_path
+                conn_info = (rt.provider_mode, build_runtime_connection(rt)) if (rt and rt.status != "DELETED") else None
 
-                if dep.status in ("SUCCEEDED", "FAILED", "STOPPED", "LOST"):
-                    final_text, final_offset = await read_deployment_log_chunk(session, dep, offset)
+            if conn_info is not None:
+                text, new_offset = await read_deployment_log_chunk_from_connection(
+                    conn_info[0], conn_info[1], log_path, offset
+                )
+            else:
+                text, new_offset = "", offset
+
+            if text:
+                offset = new_offset
+                _LOG_TAIL_OFFSETS[deployment_id] = offset
+                idle_cycles = 0
+                for line in text.splitlines(keepends=True):
+                    await event_bus.publish_log_line(deployment_id, line)
+            else:
+                idle_cycles += 1
+
+            if dep_status in ("SUCCEEDED", "FAILED", "STOPPED", "LOST"):
+                if conn_info is not None:
+                    final_text, final_offset = await read_deployment_log_chunk_from_connection(
+                        conn_info[0], conn_info[1], log_path, offset
+                    )
                     if final_text:
                         _LOG_TAIL_OFFSETS[deployment_id] = final_offset
                         for line in final_text.splitlines(keepends=True):
                             await event_bus.publish_log_line(deployment_id, line)
-                    return
+                return
             await asyncio.sleep(1.0)
     finally:
         _ACTIVE_LOG_TAILERS.discard(deployment_id)
-        if not event_bus.has_log_subscribers(deployment_id):
-            _LOG_TAIL_OFFSETS.pop(deployment_id, None)
+        _LOG_TAIL_OFFSETS.pop(deployment_id, None)
 
 
 async def stop_deployment(session: Session, dep: Deployment) -> Deployment:

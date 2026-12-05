@@ -27,6 +27,7 @@ export default function ProjectsPage() {
   const [deployingId, setDeployingId] = useState("");
   const [showCreate, setShowCreate] = useState(false);
   const [error, setError] = useState("");
+  const [modalError, setModalError] = useState("");
 
   // Create form fields
   const [name, setName] = useState("");
@@ -83,7 +84,7 @@ export default function ProjectsPage() {
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError("");
+    setModalError("");
     const envVars: Record<string, string> = {};
     for (const line of envText.split("\n")) {
       const trimmed = line.trim();
@@ -114,8 +115,8 @@ export default function ProjectsPage() {
         health_port: kind === "SERVICE" && healthPort ? Number(healthPort) : null,
         health_path: "/health",
         enable_tunnel: kind === "SERVICE" && enableTunnel,
-        checkpoint_dir: checkpointDir,
-        checkpoint_target_uri: checkpointUri,
+        checkpoint_dir: kind === "JOB" ? checkpointDir : "",
+        checkpoint_target_uri: kind === "JOB" ? checkpointUri : "",
         env_vars: envVars,
       });
       setName("");
@@ -124,10 +125,11 @@ export default function ProjectsPage() {
       setCheckpointDir("");
       setCheckpointUri("");
       setEnvText("");
+      setModalError("");
       setShowCreate(false);
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "创建项目失败");
+      setModalError(err instanceof Error ? err.message : "创建项目失败");
     }
   };
 
@@ -144,7 +146,10 @@ export default function ProjectsPage() {
         </div>
         {canOperate && (
         <button
-          onClick={() => setShowCreate(true)}
+          onClick={() => {
+            setModalError("");
+            setShowCreate(true);
+          }}
           className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-500"
         >
           <Plus className="h-3.5 w-3.5" />
@@ -314,12 +319,20 @@ export default function ProjectsPage() {
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h2 className="text-base font-semibold text-slate-100">新建项目部署配方</h2>
               <button
-                onClick={() => setShowCreate(false)}
+                onClick={() => {
+                  setModalError("");
+                  setShowCreate(false);
+                }}
                 className="text-slate-400 hover:text-slate-200"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
+            {modalError && (
+              <div className="mt-4 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300">
+                {modalError}
+              </div>
+            )}
             <form onSubmit={handleCreate} className="mt-4 space-y-4 text-xs">
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div>

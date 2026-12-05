@@ -56,6 +56,7 @@ export default function RuntimesPage() {
   const [creating, setCreating] = useState(false);
   const [busyId, setBusyId] = useState("");
   const [error, setError] = useState("");
+  const [modalError, setModalError] = useState("");
 
   // Create form state
   const [displayName, setDisplayName] = useState("");
@@ -90,7 +91,7 @@ export default function RuntimesPage() {
     const spec = specs[selectedSpecIdx];
     if (!spec) return;
     setCreating(true);
-    setError("");
+    setModalError("");
     try {
       await api.createRuntime({
         display_name: displayName.trim(),
@@ -99,10 +100,11 @@ export default function RuntimesPage() {
         shape: spec.shape,
       });
       setDisplayName("");
+      setModalError("");
       setShowCreate(false);
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "创建运行时失败");
+      setModalError(err instanceof Error ? err.message : "创建运行时失败");
     } finally {
       setCreating(false);
     }
@@ -152,7 +154,10 @@ export default function RuntimesPage() {
             同步远端实例
           </button>
           <button
-            onClick={() => setShowCreate(true)}
+            onClick={() => {
+              setModalError("");
+              setShowCreate(true);
+            }}
             className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-blue-500"
           >
             <Plus className="h-3.5 w-3.5" />
@@ -378,12 +383,20 @@ export default function RuntimesPage() {
                 申请新的 Google Colab 运行时
               </h2>
               <button
-                onClick={() => setShowCreate(false)}
+                onClick={() => {
+                  setModalError("");
+                  setShowCreate(false);
+                }}
                 className="text-slate-400 hover:text-slate-200"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
+            {modalError && (
+              <div className="mt-4 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300">
+                {modalError}
+              </div>
+            )}
             <form onSubmit={handleCreate} className="mt-4 space-y-4">
               <div>
                 <label className="mb-1.5 block text-xs font-medium text-slate-300">

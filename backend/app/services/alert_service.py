@@ -168,24 +168,35 @@ async def trigger_alert(
         return None
 
     now = utcnow()
-    matching_rule = rules[0]
+    cutoff = now - timedelta(seconds=cooldown_seconds)
 
-    # Deduplicate noisy alerts within cooldown window
-    recent = session.exec(
-        select(AlertEvent)
-        .where(
+    # Check cooldown per matched rule so a lower-threshold rule firing does not suppress
+    # a higher-threshold rule breaching within the same cooldown window.
+    recent_events = session.exec(
+        select(AlertEvent).where(
             AlertEvent.rule_type == rule_type,
             AlertEvent.runtime_id == runtime_id,
             AlertEvent.deployment_id == deployment_id,
-            AlertEvent.created_at >= now - timedelta(seconds=cooldown_seconds),
+            AlertEvent.created_at >= cutoff,
         )
-        .order_by(AlertEvent.created_at.desc())
-    ).first()
-    if recent:
+    ).all()
+    recent_rule_ids = {ev.rule_id for ev in recent_events if ev.rule_id}
+    has_recent_for_target = bool(recent_events)
+
+    eligible_rules: list[AlertRule] = []
+    for r in rules:
+        if r.id in recent_rule_ids:
+            continue
+        if has_recent_for_target and r.last_triggered_at is not None and r.last_triggered_at >= cutoff:
+            continue
+        eligible_rules.append(r)
+
+    if not eligible_rules:
         return None
 
+    matching_rule = eligible_rules[0]
     delivered = False
-    for r in rules:
+    for r in eligible_rules:
         if r.webhook_url:
             ok = await _deliver_webhook(r.webhook_url, severity, rule_type, title, detail)
             if ok:
@@ -240,7 +251,7 @@ async def _deliver_webhook(
 
     parsed = urlsplit(safe_url)
     scheme = parsed.scheme.lower()
-    hostname = (parsed.hostname or "").strip().lower()
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
     port = parsed.port or (443 if scheme == "https" else 80)
 
     try:
@@ -256,13 +267,9 @@ async def _deliver_webhook(
             logger.warning("Blocked webhook delivery to non-public resolved IP(s) for host %s", hostname)
             return False
 
-    pinned_ip = resolved_ips[0]
-    pinned_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
     default_port = 443 if scheme == "https" else 80
-    pinned_netloc = pinned_host if port == default_port else f"{pinned_host}:{port}"
-    pinned_url = urlunsplit((scheme, pinned_netloc, parsed.path or "/", parsed.query, ""))
-
-    host_header = hostname if port == default_port else f"{hostname}:{port}"
+    host_for_header = f"[{hostname}]" if ":" in hostname else hostname
+    host_header = host_for_header if port == default_port else f"{host_for_header}:{port}"
     headers = {"Host": host_header}
     extensions = {"sni_hostname": hostname} if scheme == "https" else None
 
@@ -275,17 +282,28 @@ async def _deliver_webhook(
         "text": f"[Colab Console | {severity.upper()}] {title}\n{detail}",
         "content": {"text": f"[Colab Console | {severity.upper()}] {title}\n{detail}"},
     }
+    last_exc: Optional[Exception] = None
     try:
         async with httpx.AsyncClient(timeout=8.0, follow_redirects=False, trust_env=False) as client:
-            req = client.build_request(
-                "POST",
-                pinned_url,
-                json=payload,
-                headers=headers,
-                extensions=extensions,
-            )
-            resp = await client.send(req)
-            return resp.status_code < 400
+            for pinned_ip in resolved_ips:
+                pinned_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+                pinned_netloc = pinned_host if port == default_port else f"{pinned_host}:{port}"
+                pinned_url = urlunsplit((scheme, pinned_netloc, parsed.path or "/", parsed.query, ""))
+                req = client.build_request(
+                    "POST",
+                    pinned_url,
+                    json=payload,
+                    headers=headers,
+                    extensions=extensions,
+                )
+                try:
+                    resp = await client.send(req)
+                    return resp.status_code < 400
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.NetworkError) as exc:
+                    last_exc = exc
+                    continue
     except Exception as exc:
-        logger.warning("Alert webhook delivery failed for %s: %s", hostname, exc)
-        return False
+        last_exc = exc
+    if last_exc is not None:
+        logger.warning("Alert webhook delivery failed for %s: %s", hostname, last_exc)
+    return False

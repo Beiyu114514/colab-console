@@ -121,11 +121,38 @@ function extractErrorMessage(rawText: string, fallback: string): string {
   return trimmed.slice(0, 300) || fallback;
 }
 
+function isConsoleSessionUnauthorized(res: Response, rawText: string): boolean {
+  const scope = (res.headers.get("X-Auth-Scope") || "").trim().toLowerCase();
+  if (scope === "console") {
+    return true;
+  }
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (parsed && typeof parsed === "object") {
+      // Upstream ColabAPIError responses return { error, reason, details } and must NOT log out the Console user
+      if (typeof parsed.error === "string" && "reason" in parsed) {
+        return false;
+      }
+      if ("detail" in parsed) {
+        return true;
+      }
+    }
+  } catch {
+    // Non-JSON proxy 401 should not blindly drop the Console session
+  }
+  return false;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
     credentials: "include",
     headers: {
+      "X-Requested-With": "XMLHttpRequest",
       ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
       ...(init?.headers || {}),
     },
@@ -133,7 +160,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
   const rawText = await res.text();
   if (!res.ok) {
-    if (res.status === 401 && !path.startsWith("/api/v1/users/auth/")) {
+    if (
+      res.status === 401 &&
+      !path.startsWith("/api/v1/users/auth/") &&
+      isConsoleSessionUnauthorized(res, rawText)
+    ) {
       clearLegacyStoredToken();
       onUnauthorizedHandler?.();
     }

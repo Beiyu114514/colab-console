@@ -8,6 +8,8 @@ services:
     env_file:
       - .env
     volumes:
+      # Backend runs as non-root uid/gid 10001 (appuser). If upgrading a pre-existing root-owned volume,
+      # run once: docker run --rm -v colab_console_data:/data alpine chown -R 10001:10001 /data
       - colab_console_data:/app/data
     restart: unless-stopped
 

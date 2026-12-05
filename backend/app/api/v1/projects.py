@@ -2,7 +2,7 @@ import asyncio
 import json
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import func
 from sqlmodel import Session, select
 from sse_starlette.sse import EventSourceResponse
@@ -10,7 +10,7 @@ from sse_starlette.sse import EventSourceResponse
 from app.core.crypto import get_vault, mask_secret_dict
 from app.core.db import get_engine, get_session
 from app.core.events import event_bus
-from app.core.security import require_operator, require_viewer
+from app.core.security import require_operator, require_stream_viewer, require_viewer
 from app.models.entities import Deployment, Project, RuntimeRecord, User, utcnow
 from app.models.schemas import (
     DeploymentOut,
@@ -25,6 +25,7 @@ from app.services.deployer import (
     deployment_to_out,
     ensure_log_tailer,
     read_deployment_log_chunk,
+    read_deployment_log_chunk_from_connection,
     stop_deployment,
     sync_deployment_checkpoint,
     validate_checkpoint_dir,
@@ -34,7 +35,7 @@ from app.services.deployer import (
     validate_health_path,
     validate_health_port,
 )
-from app.services.monitor import sanitize_public_url
+from app.services.monitor import build_runtime_connection, sanitize_public_url
 from app.services.runtime_service import slugify
 
 router = APIRouter(prefix="/api/v1", tags=["projects"])
@@ -240,6 +241,8 @@ def update_project(
     data = body.model_dump(exclude_unset=True)
     env_vars = data.pop("env_vars", None)
     for k, v in data.items():
+        if v is None and k != "health_port":
+            raise HTTPException(status_code=422, detail=f"Field '{k}' must not be null.")
         setattr(project, k, v)
     if project.preferred_variant == "VARIANT_CPU":
         project.preferred_accelerator = ""
@@ -415,7 +418,7 @@ async def get_deployment_logs(
 async def stream_deployment_logs(
     deployment_id: str,
     request: Request,
-    _user: User = Depends(require_viewer),
+    _user: User = Depends(require_stream_viewer),
 ):
     with Session(get_engine()) as session:
         dep = session.get(Deployment, deployment_id)
@@ -426,14 +429,27 @@ async def stream_deployment_logs(
         # Subscribe BEFORE reading the initial log snapshot so no lines emitted in between are lost
         queue = event_bus.subscribe_logs(deployment_id)
         try:
+            dep_status: Optional[str] = None
+            log_path = ""
+            conn_info = None
             with Session(get_engine()) as session:
                 dep_now = session.get(Deployment, deployment_id)
                 if dep_now:
-                    initial_text, next_offset = await read_deployment_log_chunk(session, dep_now, offset=0)
-                    if dep_now.status not in ("SUCCEEDED", "FAILED", "STOPPED", "LOST"):
-                        ensure_log_tailer(deployment_id, start_offset=next_offset)
-                else:
-                    initial_text = ""
+                    dep_status = dep_now.status
+                    log_path = dep_now.log_path
+                    rt = session.get(RuntimeRecord, dep_now.runtime_id)
+                    if rt and rt.status != "DELETED":
+                        conn_info = (rt.provider_mode, build_runtime_connection(rt))
+
+            if conn_info is not None:
+                initial_text, next_offset = await read_deployment_log_chunk_from_connection(
+                    conn_info[0], conn_info[1], log_path, offset=0
+                )
+            else:
+                initial_text, next_offset = "", 0
+
+            if dep_status is not None and dep_status not in ("SUCCEEDED", "FAILED", "STOPPED", "LOST"):
+                ensure_log_tailer(deployment_id, start_offset=next_offset)
             yield {"event": "log", "data": json.dumps({"text": initial_text, "reset": True})}
             while True:
                 if await request.is_disconnected():

@@ -326,10 +326,12 @@ async def _finalize_runtime_operation(runtime_id: str, op_name: str, mode: str) 
                 rt.updated_at = utcnow()
                 session.add(rt)
                 session.commit()
+                session.refresh(rt)
                 await event_bus.publish_global(
                     "runtime_updated",
                     {"runtime_id": rt.id, "status": rt.status, "error": rt.last_error},
                 )
+                session.expunge(rt)
                 return rt
 
             if op.get("error"):
@@ -339,10 +341,12 @@ async def _finalize_runtime_operation(runtime_id: str, op_name: str, mode: str) 
                 rt.updated_at = utcnow()
                 session.add(rt)
                 session.commit()
+                session.refresh(rt)
                 await event_bus.publish_global(
                     "runtime_updated",
                     {"runtime_id": rt.id, "status": rt.status, "error": rt.last_error},
                 )
+                session.expunge(rt)
                 return rt
 
             resp_rt = op.get("response") or {}
@@ -364,10 +368,12 @@ async def _finalize_runtime_operation(runtime_id: str, op_name: str, mode: str) 
                 rt.updated_at = utcnow()
                 session.add(rt)
                 session.commit()
+                session.refresh(rt)
                 await event_bus.publish_global(
                     "runtime_updated",
                     {"runtime_id": rt.id, "status": rt.status, "error": rt.last_error},
                 )
+                session.expunge(rt)
                 return rt
 
             rt.enc_proxy_url = vault.encrypt_str(proxy_url)
@@ -390,6 +396,8 @@ async def _finalize_runtime_operation(runtime_id: str, op_name: str, mode: str) 
                 await sample_runtime(session, rt)
             except Exception:
                 pass
+            session.refresh(rt)
+            session.expunge(rt)
             return rt
         except Exception as exc:
             rt.status = "UNREACHABLE"
@@ -397,10 +405,12 @@ async def _finalize_runtime_operation(runtime_id: str, op_name: str, mode: str) 
             rt.updated_at = utcnow()
             session.add(rt)
             session.commit()
+            session.refresh(rt)
             await event_bus.publish_global(
                 "runtime_updated",
                 {"runtime_id": rt.id, "status": rt.status, "error": rt.last_error},
             )
+            session.expunge(rt)
             return rt
 
 

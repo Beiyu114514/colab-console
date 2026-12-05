@@ -107,6 +107,13 @@ class ProjectCreateIn(BaseModel):
     checkpoint_target_uri: str = ""
     env_vars: dict[str, str] = Field(default_factory=dict)
 
+    @field_validator("name", "start_cmd")
+    @classmethod
+    def _reject_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Field must not be blank.")
+        return value.strip()
+
 
 class ProjectUpdateIn(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=120)

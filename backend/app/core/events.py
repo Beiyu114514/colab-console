@@ -27,6 +27,16 @@ def spawn_background_task(coro: Coroutine[Any, Any, Any], *, name: str = "") -> 
     return task
 
 
+async def shutdown_background_tasks() -> None:
+    """Cancels and awaits all tracked background tasks cleanly before closing HTTP pools."""
+    tasks = list(_background_tasks)
+    for t in tasks:
+        t.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    _background_tasks.clear()
+
+
 class EventBus:
     """In-process async pub/sub bus for global SSE updates and per-deployment log streams."""
 
@@ -48,14 +58,16 @@ class EventBus:
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "data": payload,
         }
-        stale: list[asyncio.Queue[dict[str, Any]]] = []
         for q in list(self._global_subscribers):
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
             try:
                 q.put_nowait(msg)
             except asyncio.QueueFull:
-                stale.append(q)
-        for q in stale:
-            self._global_subscribers.discard(q)
+                pass
 
     def subscribe_logs(self, deployment_id: str) -> asyncio.Queue[str]:
         q: asyncio.Queue[str] = asyncio.Queue(maxsize=512)

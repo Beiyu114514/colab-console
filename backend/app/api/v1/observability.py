@@ -10,7 +10,7 @@ from sse_starlette.sse import EventSourceResponse
 
 from app.core.db import get_session
 from app.core.events import event_bus
-from app.core.security import require_admin, require_viewer
+from app.core.security import require_admin, require_stream_viewer, require_viewer
 from app.models.entities import AlertEvent, AlertRule, Deployment, MetricSample, Project, RuntimeRecord, User, utcnow
 from app.models.schemas import AlertEventOut, AlertRuleCreateIn, AlertRuleOut, DashboardSummaryOut
 from app.providers.base import ColabAPIError
@@ -191,7 +191,7 @@ def list_alert_events(
 @router.get("/events/stream")
 async def stream_global_events(
     request: Request,
-    _user: User = Depends(require_viewer),
+    _user: User = Depends(require_stream_viewer),
 ):
     async def _gen():
         q = event_bus.subscribe_global()

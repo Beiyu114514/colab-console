@@ -3,7 +3,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import threading
 from typing import Any
+import uuid
 
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -21,29 +23,56 @@ class SecretVault:
             key_file.parent.mkdir(parents=True, exist_ok=True)
             if key_file.exists():
                 raw_key = key_file.read_text(encoding="utf-8").strip()
+                if not raw_key:
+                    raise ValueError(
+                        f"Master key file '{key_file}' is empty. Remove it or set MASTER_KEY explicitly."
+                    )
             else:
-                raw_key = Fernet.generate_key().decode("ascii")
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                try:
-                    fd = os.open(str(key_file), flags, 0o600)
-                except FileExistsError:
-                    raw_key = key_file.read_text(encoding="utf-8").strip()
-                else:
-                    try:
-                        os.fchmod(fd, 0o600)
-                    except OSError:
-                        pass
-                    with os.fdopen(fd, "w", encoding="utf-8") as fp:
-                        fp.write(raw_key)
+                raw_key = self._create_or_load_key_file(key_file)
         self._fernet = Fernet(self._normalize_key(raw_key))
 
     @staticmethod
-    def _normalize_key(raw_key: str) -> bytes:
+    def _create_or_load_key_file(key_file: Path) -> str:
+        """Atomically writes a 0600 key file via temp+fsync+hardlink so readers never see a 0-byte file."""
+        generated = Fernet.generate_key().decode("ascii")
+        tmp_path = key_file.parent / f".master_key.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        fd = os.open(str(tmp_path), flags, 0o600)
         try:
-            Fernet(raw_key.encode("ascii"))
-            return raw_key.encode("ascii")
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                fp.write(generated)
+                fp.flush()
+                os.fsync(fp.fileno())
+            try:
+                os.link(str(tmp_path), str(key_file))
+                return generated
+            except FileExistsError:
+                loaded = key_file.read_text(encoding="utf-8").strip()
+                if not loaded:
+                    raise ValueError(
+                        f"Master key file '{key_file}' is empty. Remove it or set MASTER_KEY explicitly."
+                    )
+                return loaded
+        finally:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _normalize_key(raw_key: str) -> bytes:
+        clean = raw_key.strip()
+        if not clean:
+            raise ValueError("Master encryption key must not be empty.")
+        try:
+            Fernet(clean.encode("ascii"))
+            return clean.encode("ascii")
         except Exception:
-            digest = hashlib.sha256(raw_key.encode("utf-8")).digest()
+            digest = hashlib.sha256(clean.encode("utf-8")).digest()
             return base64.urlsafe_b64encode(digest)
 
     def encrypt_str(self, plaintext: str) -> str:
@@ -71,18 +100,22 @@ class SecretVault:
 
 
 _vault: SecretVault | None = None
+_VAULT_LOCK = threading.Lock()
 
 
 def get_vault() -> SecretVault:
     global _vault
     if _vault is None:
-        _vault = SecretVault()
+        with _VAULT_LOCK:
+            if _vault is None:
+                _vault = SecretVault()
     return _vault
 
 
 def reset_vault() -> None:
     global _vault
-    _vault = None
+    with _VAULT_LOCK:
+        _vault = None
 
 
 def mask_secret_dict(secrets: dict[str, str]) -> dict[str, str]:

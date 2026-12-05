@@ -1,6 +1,7 @@
 from datetime import timedelta
 import json
 import math
+import re
 import time
 from typing import Any, Optional
 from urllib.parse import urlsplit
@@ -98,17 +99,19 @@ if os.path.isdir(status_dir):
                 continue
             pid = st.get("pid")
             alive = False
-            if pid:
+            if pid is not None and not isinstance(pid, bool):
                 try:
-                    os.kill(int(pid), 0)
-                    # Check if zombie
-                    stat_path = f"/proc/{int(pid)}/stat"
-                    if os.path.exists(stat_path):
-                        with open(stat_path) as pf:
-                            if " Z " not in pf.read():
-                                alive = True
-                    else:
-                        alive = True
+                    pid_int = int(pid)
+                    if pid_int > 0:
+                        os.kill(pid_int, 0)
+                        # Check if zombie
+                        stat_path = f"/proc/{pid_int}/stat"
+                        if os.path.exists(stat_path):
+                            with open(stat_path) as pf:
+                                if " Z " not in pf.read():
+                                    alive = True
+                        else:
+                            alive = True
                 except (OSError, ValueError, TypeError):
                     alive = False
             # Avoid race when runner exits cleanly between reading status.json and os.kill
@@ -158,6 +161,11 @@ print(json.dumps({
 """
 
 
+_VALID_HOSTNAME_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+)
+
+
 def sanitize_public_url(raw_url: Any, provider_mode: str = "live") -> str:
     """Validates deployment public_url from untrusted runtime status.json before storing/rendering."""
     if not isinstance(raw_url, str):
@@ -165,14 +173,14 @@ def sanitize_public_url(raw_url: Any, provider_mode: str = "live") -> str:
     clean = raw_url.strip()
     if not clean or len(clean) > 2048:
         return ""
-    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in clean):
+    if "\\" in clean or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in clean):
         return ""
     parsed = urlsplit(clean)
     scheme = parsed.scheme.lower()
     if parsed.username is not None or parsed.password is not None:
         return ""
     hostname = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not hostname:
+    if not hostname or len(hostname) > 253 or not _VALID_HOSTNAME_RE.match(hostname):
         return ""
     try:
         port = parsed.port
@@ -368,9 +376,15 @@ async def _reconcile_deployments(
             continue
 
         changed = False
-        if st.get("pid") and dep.pid != int(st["pid"]):
-            dep.pid = int(st["pid"])
-            changed = True
+        raw_pid = st.get("pid")
+        if raw_pid is not None and not isinstance(raw_pid, bool):
+            try:
+                parsed_pid = int(raw_pid)
+            except (TypeError, ValueError):
+                parsed_pid = None
+            if parsed_pid and parsed_pid > 0 and dep.pid != parsed_pid:
+                dep.pid = parsed_pid
+                changed = True
         safe_pub_url = sanitize_public_url(st.get("public_url"), runtime.provider_mode)
         if safe_pub_url and dep.public_url != safe_pub_url:
             dep.public_url = safe_pub_url

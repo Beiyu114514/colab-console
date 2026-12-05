@@ -159,6 +159,19 @@ def test_health_probe_ssrf_validation_and_pinned_loopback(tmp_path: Path, monkey
             ),
             encoding="utf-8",
         )
+        # Redirect to metadata IP must NOT be followed by http.client.HTTPConnection
+        (status_dir / "dep_redirect.status.json").write_text(
+            json.dumps(
+                {
+                    "deployment_id": "dep_redirect",
+                    "status": "RUNNING",
+                    "pid": os.getpid(),
+                    "health_port": port,
+                    "health_path": "/redirect",
+                }
+            ),
+            encoding="utf-8",
+        )
         # Invalid port out of range
         (status_dir / "dep_badport.status.json").write_text(
             json.dumps(
@@ -186,9 +199,11 @@ def test_health_probe_ssrf_validation_and_pinned_loopback(tmp_path: Path, monkey
         parsed = json.loads(proc.stdout.strip().splitlines()[-1])
         deps = parsed["deployments"]
         assert deps["dep_ok"]["health_status"] == "healthy"
+        assert deps["dep_redirect"]["health_status"] == "healthy"
         assert deps["dep_ssrf"]["health_status"] == "unhealthy"
         assert deps["dep_badport"]["health_status"] == "unhealthy"
         assert "/health" in hit_paths
+        assert "/redirect" in hit_paths
     finally:
         server.shutdown()
         server.server_close()
@@ -867,7 +882,7 @@ def test_sqlite_pragmas_and_sync_route_threadpool_offloading(tmp_path: Path, mon
             busy_timeout = conn.execute(text("PRAGMA busy_timeout;")).scalar()
             fk_enabled = conn.execute(text("PRAGMA foreign_keys;")).scalar()
             journal = conn.execute(text("PRAGMA journal_mode;")).scalar()
-        assert busy_timeout == 5000
+        assert busy_timeout == 15000
         assert fk_enabled == 1
         assert str(journal).lower() == "wal"
 

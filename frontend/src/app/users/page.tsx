@@ -34,6 +34,7 @@ export default function UsersPage() {
   const [resetTarget, setResetTarget] = useState<ConsoleUser | null>(null);
   const [resetPassword, setResetPassword] = useState("");
   const [error, setError] = useState("");
+  const [modalError, setModalError] = useState("");
   const [notice, setNotice] = useState("");
 
   // Create form
@@ -67,7 +68,7 @@ export default function UsersPage() {
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError("");
+    setModalError("");
     setNotice("");
     try {
       await api.createUser({
@@ -81,27 +82,29 @@ export default function UsersPage() {
       setDisplayName("");
       setPassword("");
       setRole("operator");
+      setModalError("");
       setShowCreate(false);
       setNotice("新成员账号已创建");
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "创建成员失败");
+      setModalError(err instanceof Error ? err.message : "创建成员失败");
     }
   };
 
   const handleResetPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!resetTarget) return;
-    setError("");
+    setModalError("");
     setNotice("");
     try {
       await api.updateUser(resetTarget.id, { new_password: resetPassword });
       setNotice(`已重置 ${resetTarget.username} 的密码并强制吊销其旧登录会话`);
+      setModalError("");
       setResetTarget(null);
       setResetPassword("");
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "重置密码失败");
+      setModalError(err instanceof Error ? err.message : "重置密码失败");
     }
   };
 
@@ -117,7 +120,10 @@ export default function UsersPage() {
           </p>
         </div>
         <button
-          onClick={() => setShowCreate(true)}
+          onClick={() => {
+            setModalError("");
+            setShowCreate(true);
+          }}
           className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-500"
         >
           <Plus className="h-3.5 w-3.5" />
@@ -193,13 +199,17 @@ export default function UsersPage() {
                       <select
                         value={u.role}
                         onChange={async (e) => {
+                          const nextRole = e.target.value as UserRole;
                           setError("");
                           setNotice("");
                           try {
-                            await api.updateUser(u.id, { role: e.target.value as UserRole });
-                            setNotice(`已更新 ${u.username} 角色为 ${e.target.value}`);
+                            await api.updateUser(u.id, { role: nextRole });
+                            setNotice(`已更新 ${u.username} 角色为 ${nextRole}`);
                             if (isSelf) {
                               await refreshAuth();
+                              if (nextRole !== "admin") {
+                                return;
+                              }
                             }
                             await load();
                           } catch (err) {
@@ -248,6 +258,7 @@ export default function UsersPage() {
                       <div className="inline-flex items-center gap-2">
                         <button
                           onClick={() => {
+                            setModalError("");
                             setResetTarget(u);
                             setResetPassword("");
                           }}
@@ -291,12 +302,20 @@ export default function UsersPage() {
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h2 className="text-base font-semibold text-slate-100">新增控制台成员</h2>
               <button
-                onClick={() => setShowCreate(false)}
+                onClick={() => {
+                  setModalError("");
+                  setShowCreate(false);
+                }}
                 className="text-slate-400 hover:text-slate-200"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
+            {modalError && (
+              <div className="mt-4 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300">
+                {modalError}
+              </div>
+            )}
             <form onSubmit={handleCreate} className="mt-4 space-y-4 text-xs">
               <div>
                 <label className="mb-1 block text-slate-300">用户名 *</label>
@@ -369,12 +388,20 @@ export default function UsersPage() {
                 重置密码：@{resetTarget.username}
               </h2>
               <button
-                onClick={() => setResetTarget(null)}
+                onClick={() => {
+                  setModalError("");
+                  setResetTarget(null);
+                }}
                 className="text-slate-400 hover:text-slate-200"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
+            {modalError && (
+              <div className="mt-4 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300">
+                {modalError}
+              </div>
+            )}
             <form onSubmit={handleResetPassword} className="mt-4 space-y-4 text-xs">
               <div>
                 <label className="mb-1 block text-slate-300">新密码（至少 8 位）</label>

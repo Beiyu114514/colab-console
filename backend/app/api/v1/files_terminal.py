@@ -14,6 +14,7 @@ from app.core.security import (
     authenticate_websocket_user,
     is_allowed_websocket_origin,
     require_operator,
+    require_stream_viewer,
     require_viewer,
 )
 from app.models.entities import RuntimeRecord, User
@@ -155,12 +156,13 @@ async def download_runtime_file(
     runtime_id: str,
     path: str = Query(...),
     range_header: Optional[str] = Header(default=None, alias="Range"),
-    _user: User = Depends(require_viewer),
-    session: Session = Depends(get_session),
+    _user: User = Depends(require_stream_viewer),
 ):
-    rt = _get_ready_runtime(session, runtime_id)
-    jupyter = registry.get_jupyter(rt.provider_mode)
-    conn = build_runtime_connection(rt)
+    with Session(get_engine()) as session:
+        rt = _get_ready_runtime(session, runtime_id)
+        provider_mode = rt.provider_mode
+        conn = build_runtime_connection(rt)
+    jupyter = registry.get_jupyter(provider_mode)
     status_code, headers, stream = await jupyter.download_file_stream(conn, path, range_header=range_header)
     headers["Content-Disposition"] = build_content_disposition(path)
     return StreamingResponse(stream, status_code=status_code, headers=headers)
