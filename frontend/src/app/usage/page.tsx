@@ -384,15 +384,20 @@ export default function ComputeUnitsPage() {
       {overview?.api_error && (
         <Alert>
           <Info className="size-4" />
-          <AlertDescription className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span>
-              当前已自动切换为本地硬件规格速率估算（{overview.api_error}）
-            </span>
+          <AlertDescription className="flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="min-w-0 space-y-0.5">
+              <div className="font-medium text-foreground">
+                当前已自动切换为本地硬件规格速率估算
+              </div>
+              <div className="break-words text-muted-foreground">
+                {overview.api_error}
+              </div>
+            </div>
             {isAdmin && (
               <Button
                 variant="outline"
                 size="sm"
-                className="h-7 px-2.5 text-xs"
+                className="h-7 shrink-0 px-2.5 text-xs"
                 onClick={openConfigDialog}
               >
                 手动校准余额

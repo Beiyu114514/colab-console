@@ -20,13 +20,14 @@ from app.models.entities import (
     utcnow,
 )
 from app.providers.base import ColabAPIError
-from app.providers.colab_control import LiveColabControlProvider
+from app.providers.colab_control import LiveColabControlProvider, sanitize_upstream_error_text
 from app.providers.registry import registry
 from app.services.compute_units import (
     ensure_runtime_usage_ledger,
     get_or_create_compute_unit_config,
     parse_ccu_payload,
     sample_compute_units,
+    sanitize_ccu_api_error,
     seed_mock_compute_units_if_empty,
     settle_runtime_usage,
 )
@@ -935,3 +936,135 @@ def test_compute_units_post_config_sample_failure_and_integrity_error_recovery(
         monkeypatch.setattr(session, "commit", _racy_commit_usage)
         usage = ensure_runtime_usage_ledger(session, rt)
         assert usage.runtime_id == rt.id
+
+
+@pytest.mark.asyncio
+async def test_live_ccu_tunnel_header_fallback_user_info_and_html_sanitization():
+    google_400_html = (
+        "<!DOCTYPE html>\n<html lang=en>\n<meta charset=utf-8>\n"
+        "<meta name=viewport content=\"initial-scale=1, minimum-scale=1, width=device-width\">\n"
+        "<title>Error 400 (Bad Request)!!1</title>\n"
+        "<style>*{margin:0;padding:0}</style>\n"
+        "<p><b>400.</b> <ins>That's an error.</ins>"
+    )
+    seen_requests: list[tuple[str, str | None]] = []
+    mode = {"user_info_ok": True}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append((request.url.path, request.headers.get("x-colab-tunnel")))
+        assert request.headers.get("authorization") == "Bearer live-tok"
+        if request.url.path == "/tun/m/ccu-info":
+            return httpx.Response(
+                400,
+                text=google_400_html,
+                headers={"content-type": "text/html; charset=utf-8"},
+            )
+        if request.url.path == "/v1/user-info":
+            if mode["user_info_ok"]:
+                return httpx.Response(
+                    200,
+                    json={
+                        "subscriptionTier": "SUBSCRIPTION_TIER_PRO",
+                        "paidComputeUnitsBalance": 95.5,
+                        "eligibleAccelerators": [
+                            {"variant": "VARIANT_GPU", "models": ["T4", "L4", "A100"]},
+                            {"variant": "VARIANT_TPU", "models": ["V5E1"]},
+                        ],
+                        "ineligibleAccelerators": [
+                            {"variant": "VARIANT_GPU", "models": ["H100"]},
+                            {"variant": "VARIANT_TPU", "models": None},
+                        ],
+                    },
+                )
+            return httpx.Response(
+                403,
+                json={
+                    "error": {
+                        "code": 403,
+                        "message": "Caller project is not allowed",
+                        "status": "PERMISSION_DENIED",
+                        "details": [{"reason": "USER_PROJECT_DENIED"}],
+                    }
+                },
+            )
+        return httpx.Response(404, text="Not Found")
+
+    provider = LiveColabControlProvider(
+        base_url="https://colab.mock.test",
+        ccu_info_url="https://colab.mock.test/tun/m/ccu-info",
+        user_info_url="https://colab.mock.test/v1/user-info",
+        transport=httpx.MockTransport(_handler),
+    )
+    try:
+        # 1) Primary /tun/m/ccu-info fails with HTML 400 (with X-Colab-Tunnel header) -> falls back to /v1/user-info
+        raw = await provider.get_ccu_info("live-tok")
+        assert seen_requests == [
+            ("/tun/m/ccu-info", "Google"),
+            ("/v1/user-info", None),
+        ]
+        parsed = parse_ccu_payload(raw)
+        assert parsed["balance"] == pytest.approx(95.5)
+        assert parsed["eligible_gpus"] == ["T4", "L4", "A100"]
+        assert parsed["ineligible_gpus"] == ["H100"]
+        assert parsed["eligible_tpus"] == ["V5E1"]
+        assert parsed["ineligible_tpus"] == []
+
+        # 2) Subsequent call promotes last-working /v1/user-info directly without hitting broken /tun/m/ccu-info again
+        seen_requests.clear()
+        await provider.get_ccu_info("live-tok")
+        assert seen_requests == [("/v1/user-info", None)]
+
+        # 3) If both endpoints fail, error message is concise and contains zero raw HTML
+        seen_requests.clear()
+        mode["user_info_ok"] = False
+        with pytest.raises(ColabAPIError) as exc_both:
+            await provider.get_ccu_info("live-tok")
+        msg = exc_both.value.message
+        assert "400" in msg
+        assert "Bad Request" in msg
+        assert "403" in msg
+        assert "USER_PROJECT_DENIED" in msg
+        assert "<html" not in msg.lower()
+        assert "<!doctype" not in msg.lower()
+        assert "<style" not in msg.lower()
+    finally:
+        await provider.aclose()
+
+
+def test_legacy_persisted_html_api_error_sanitized_on_read(client: TestClient):
+    legacy_html_err = (
+        "Colab CCU endpoint returned HTTP 400: <!DOCTYPE html> <html lang=en> "
+        "<meta charset=utf-8> <title>Error 400 (Bad Request)!!1</title> <style> *{"
+    )
+    cleaned = sanitize_ccu_api_error(legacy_html_err)
+    assert cleaned == "Colab CCU 端点返回 HTTP 400 (Bad Request)"
+    assert "<" not in cleaned
+    assert sanitize_upstream_error_text(
+        "<!DOCTYPE html><html><title>Error 401 (Unauthorized)!!1</title></html>",
+        status_code=401,
+        content_type="text/html",
+    ) == "Unauthorized"
+
+    assert client.post("/api/v1/auth/mode", json={"mode": "live"}).status_code == 200
+    with Session(get_engine()) as session:
+        session.add(
+            ComputeUnitSample(
+                provider_mode="live",
+                source="estimated",
+                balance=None,
+                consumption_rate_hourly=0.0,
+                estimated_rate_hourly=0.0,
+                active_assignments=0,
+                consumed_cu=0.0,
+                api_error=legacy_html_err,
+            )
+        )
+        session.commit()
+
+    ov = client.get("/api/v1/compute-units/overview").json()
+    assert ov["api_error"] == "Colab CCU 端点返回 HTTP 400 (Bad Request)"
+    assert "<!DOCTYPE" not in ov["api_error"]
+
+    hist = client.get("/api/v1/compute-units/history?hours=24").json()
+    assert len(hist["samples"]) >= 1
+    assert hist["samples"][-1]["api_error"] == "Colab CCU 端点返回 HTTP 400 (Bad Request)"

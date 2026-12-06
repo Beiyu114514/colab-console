@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import logging
 import math
+import re
 from typing import Any, Optional
 
 from sqlalchemy import func
@@ -32,6 +33,7 @@ from app.models.schemas import (
     RuntimeComputeUsageOut,
 )
 from app.providers.base import ColabAPIError
+from app.providers.colab_control import sanitize_upstream_error_text
 from app.providers.mock_colab import SPEC_CATALOG, lookup_spec_cu_rate, spec_rate_key
 from app.providers.registry import registry
 from app.services.alert_service import trigger_alert
@@ -125,11 +127,61 @@ def parse_custom_rates(raw_json: str) -> dict[str, float]:
     return out
 
 
+_RAW_HTML_ERROR_RE = re.compile(
+    r"<!doctype\s+html|<html\b|<head\b|<body\b|<style\b|<meta\b|<title\b", re.IGNORECASE
+)
+_HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b", re.IGNORECASE)
+
+
+def sanitize_ccu_api_error(raw: str) -> str:
+    """Normalizes both live and legacy persisted CCU error strings, stripping any raw HTML."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    if _RAW_HTML_ERROR_RE.search(text):
+        status_match = _HTTP_STATUS_RE.search(text)
+        code = int(status_match.group(1)) if status_match else None
+        summary = sanitize_upstream_error_text(text, status_code=code)
+        if code is not None:
+            if summary and summary != f"HTTP {code}":
+                return f"Colab CCU 端点返回 HTTP {code} ({summary})"
+            return f"Colab CCU 端点返回 HTTP {code}"
+        return f"Colab CCU 端点返回异常页面（{summary}）" if summary else "Colab CCU 端点返回异常 HTML 页面"
+    return text[:300]
+
+
+def _extract_accelerators_by_variant(raw_items: Any, variant_token: str) -> list[str]:
+    if not isinstance(raw_items, list):
+        return []
+    out: list[str] = []
+    token = variant_token.upper()
+    for entry in raw_items:
+        if not isinstance(entry, dict):
+            continue
+        variant = str(entry.get("variant") or "").upper()
+        if token not in variant:
+            continue
+        for model in _safe_str_list(entry.get("models")):
+            if model not in out:
+                out.append(model)
+    return out
+
+
+def _merge_unique(primary: list[str], extra: list[str]) -> list[str]:
+    out = list(primary)
+    for item in extra:
+        if item not in out:
+            out.append(item)
+    return out
+
+
 def parse_ccu_payload(raw: dict[str, Any]) -> dict[str, Any]:
-    """Normalizes Colab /tun/m/ccu-info or user-info response fields."""
+    """Normalizes Colab /tun/m/ccu-info or /v1/user-info response fields."""
     balance = _safe_float(raw.get("currentBalance"))
     if balance is None:
         balance = _safe_float(raw.get("paidComputeUnitsBalance"))
+    if balance is None:
+        balance = _safe_float(raw.get("paid_compute_units_balance"))
     if balance is None:
         balance = _safe_float(raw.get("current_balance"))
     if balance is not None:
@@ -144,10 +196,25 @@ def parse_ccu_payload(raw: dict[str, Any]) -> dict[str, Any]:
     if assignments is None:
         assignments = _safe_int(raw.get("assignments_count"))
 
-    eligible_gpus = _safe_str_list(raw.get("eligibleGpus") or raw.get("eligible_gpus"))
-    ineligible_gpus = _safe_str_list(raw.get("ineligibleGpus") or raw.get("ineligible_gpus"))
-    eligible_tpus = _safe_str_list(raw.get("eligibleTpus") or raw.get("eligible_tpus"))
-    ineligible_tpus = _safe_str_list(raw.get("ineligibleTpus") or raw.get("ineligible_tpus"))
+    eligible_acc = raw.get("eligibleAccelerators") or raw.get("eligible_accelerators")
+    ineligible_acc = raw.get("ineligibleAccelerators") or raw.get("ineligible_accelerators")
+
+    eligible_gpus = _merge_unique(
+        _safe_str_list(raw.get("eligibleGpus") or raw.get("eligible_gpus")),
+        _extract_accelerators_by_variant(eligible_acc, "GPU"),
+    )
+    ineligible_gpus = _merge_unique(
+        _safe_str_list(raw.get("ineligibleGpus") or raw.get("ineligible_gpus")),
+        _extract_accelerators_by_variant(ineligible_acc, "GPU"),
+    )
+    eligible_tpus = _merge_unique(
+        _safe_str_list(raw.get("eligibleTpus") or raw.get("eligible_tpus")),
+        _extract_accelerators_by_variant(eligible_acc, "TPU"),
+    )
+    ineligible_tpus = _merge_unique(
+        _safe_str_list(raw.get("ineligibleTpus") or raw.get("ineligible_tpus")),
+        _extract_accelerators_by_variant(ineligible_acc, "TPU"),
+    )
 
     free_info = raw.get("freeCcuQuotaInfo") or raw.get("free_ccu_quota_info") or {}
     free_remaining: Optional[float] = None
@@ -646,10 +713,10 @@ async def _sample_compute_units_locked(
             ineligible_tpus = parsed["ineligible_tpus"]
         except ColabAPIError as exc:
             source = "estimated"
-            api_error = exc.message[:300]
+            api_error = sanitize_ccu_api_error(exc.message)
         except Exception as exc:
             source = "estimated"
-            api_error = f"CCU 采集异常，已降级为本地估算: {str(exc)[:240]}"
+            api_error = sanitize_ccu_api_error(f"CCU 采集异常，已降级为本地估算: {str(exc)[:240]}")
     elif target_mode == "live":
         api_error = "尚未绑定 Google Colab OAuth 账号，当前仅统计本地已知实例估算值。"
 
@@ -960,7 +1027,7 @@ def build_compute_units_overview(
         eligible_tpus = _load_json_list(latest.eligible_tpus_json)
         ineligible_tpus = _load_json_list(latest.ineligible_tpus_json)
         last_sampled_at = latest.ts
-        api_error = latest.api_error
+        api_error = sanitize_ccu_api_error(latest.api_error)
     else:
         source = "mock" if target_mode == "mock" else "estimated"
         balance = cfg.manual_balance_cu
@@ -1224,7 +1291,7 @@ def build_compute_units_history(
             active_assignments=r.active_assignments,
             consumed_cu=r.consumed_cu,
             free_quota_remaining=r.free_quota_remaining,
-            api_error=r.api_error,
+            api_error=sanitize_ccu_api_error(r.api_error),
         )
         for r in rows
     ]

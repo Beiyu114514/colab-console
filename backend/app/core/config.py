@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     google_redirect_uri: str = "http://localhost:8000/api/v1/auth/google/callback"
     colab_api_base_url: str = "https://colaboratory.googleapis.com"
     colab_ccu_info_url: str = "https://colab.research.google.com/tun/m/ccu-info"
+    colab_user_info_url: str = "https://colab.pa.googleapis.com/v1/user-info"
     google_oauth_authorize_url: str = "https://accounts.google.com/o/oauth2/v2/auth"
     google_oauth_token_url: str = "https://oauth2.googleapis.com/token"
     google_oauth_userinfo_url: str = "https://www.googleapis.com/oauth2/v2/userinfo"
