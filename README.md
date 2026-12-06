@@ -13,7 +13,7 @@
     - `viewer`：只读监控仪表盘、实时 GPU/显存曲线、项目部署与日志查看、远程文件浏览与下载。
   - 内置登录暴力爆破限流（同一 IP + 账号连续失败 5 次自动锁定 60 秒）；修改密码或禁用账号即时吊销所有旧会话。
 - **算力池管理**：对接 Google Colab API（`getSubscription`、`runtimespecs.list`、`runtimes.*`、`operations.wait`），支持 1 小时 `X-Colab-Runtime-Proxy-Token` 自动续签及活跃 Jupyter Kernel 显存清理。
-- **计算点数用量监测**：支持对接 Colab CCU 端点（`/tun/m/ccu-info`，自动剥离 XSSI 前缀并在不可用时无缝降级至本地硬件规格速率估算）与 Sandbox 模拟计费；提供 `/usage` 专属看板展示剩余点数、实时消耗速率、预计可用续航、24h/7d/30d 趋势与分时段柱状图、按算力节点分摊明细、预算进度、自定义硬件速率与低余额/高速率/日用量 Webhook 告警。
+- **计算点数用量监测**：支持对接 Colab CCU 端点（`/tun/m/ccu-info?authuser=0`，自动补齐 `authuser=0`、剥离 XSSI 前缀并在不可用时无缝降级至本地硬件规格速率估算）与 Sandbox 模拟计费；提供 `/usage` 专属看板展示剩余点数、实时消耗速率、预计可用续航、24h/7d/30d 趋势与分时段柱状图、按算力节点分摊明细、预算进度、自定义硬件速率与低余额/高速率/日用量 Webhook 告警。
 - **多项目算力调度与双模部署**：支持训练/微调（`JOB`）与推理 Web API（`SERVICE`），自动复用同规格空闲节点，脱离 Kernel 托管，支持 SSE 流式日志、Cloudflare Tunnel 公网地址回填与 Checkpoint 一键重建恢复。
 - **一键启动配方库（Isi-dev/Google-Colab_Notebooks）**：内置 72 个开源 Colab 配方（涵盖 MiniMax H3 / LTX-2.3 / Wan 2.1 & 2.2 / HunyuanVideo 1.5 / Qwen-Image 2.1 / Flux / ACE-Step / Dots.TTS 等），支持**手动点击与后台自动定时同步上游仓库目录**，稀疏拉取 Notebook、自动预装官方 ComfyUI Workflow JSON、加密注入 `HF_TOKEN`/`CIVITAI_TOKEN` 与表单参数覆写，一键拉起至 Colab GPU 运行。
 - **文件管理与双模终端**：Jupyter Contents API（>32MB 自动 chunk 分片上传）+ Range 断点下载；`xterm.js` 双模在线终端（Live 优先 `/colab/tty` 并无缝降级至 Jupyter Kernel Shell）。

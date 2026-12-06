@@ -1,4 +1,5 @@
 from datetime import timedelta
+import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -379,7 +380,9 @@ async def test_live_colab_provider_get_ccu_info_xssi_and_variants():
     def _handler(request: httpx.Request) -> httpx.Response:
         calls["n"] += 1
         assert request.headers.get("authorization") == "Bearer live-tok"
+        assert request.headers.get("x-colab-tunnel") is None
         if request.url.path == "/tun/m/ccu-info":
+            assert request.url.params.get("authuser") == "0"
             # Google XSSI prefix + real-world schema with string remainingTokens
             body = (
                 ")]}'\n"
@@ -939,7 +942,7 @@ def test_compute_units_post_config_sample_failure_and_integrity_error_recovery(
 
 
 @pytest.mark.asyncio
-async def test_live_ccu_tunnel_header_fallback_user_info_and_html_sanitization():
+async def test_live_ccu_authuser_query_fallback_user_info_and_private_api_suppression():
     google_400_html = (
         "<!DOCTYPE html>\n<html lang=en>\n<meta charset=utf-8>\n"
         "<meta name=viewport content=\"initial-scale=1, minimum-scale=1, width=device-width\">\n"
@@ -947,25 +950,45 @@ async def test_live_ccu_tunnel_header_fallback_user_info_and_html_sanitization()
         "<style>*{margin:0;padding:0}</style>\n"
         "<p><b>400.</b> <ins>That's an error.</ins>"
     )
-    seen_requests: list[tuple[str, str | None]] = []
-    mode = {"user_info_ok": True}
+    seen_requests: list[tuple[str, dict[str, str], str | None]] = []
+    mode = {"tun_ok": False, "user_info_mode": "ok"}
 
     def _handler(request: httpx.Request) -> httpx.Response:
-        seen_requests.append((request.url.path, request.headers.get("x-colab-tunnel")))
+        seen_requests.append(
+            (
+                request.url.path,
+                dict(request.url.params),
+                request.headers.get("x-colab-tunnel"),
+            )
+        )
         assert request.headers.get("authorization") == "Bearer live-tok"
         if request.url.path == "/tun/m/ccu-info":
+            if mode["tun_ok"]:
+                return httpx.Response(
+                    200,
+                    text=")]}'\n"
+                    + json.dumps(
+                        {
+                            "currentBalance": 120.5,
+                            "consumptionRateHourly": 1.25,
+                            "assignmentsCount": 1,
+                        }
+                    ),
+                )
             return httpx.Response(
                 400,
                 text=google_400_html,
                 headers={"content-type": "text/html; charset=utf-8"},
             )
         if request.url.path == "/v1/user-info":
-            if mode["user_info_ok"]:
+            if mode["user_info_mode"] == "ok":
                 return httpx.Response(
                     200,
                     json={
                         "subscriptionTier": "SUBSCRIPTION_TIER_PRO",
                         "paidComputeUnitsBalance": 95.5,
+                        "consumptionRateHourly": 2.4,
+                        "assignmentsCount": 1,
                         "eligibleAccelerators": [
                             {"variant": "VARIANT_GPU", "models": ["T4", "L4", "A100"]},
                             {"variant": "VARIANT_TPU", "models": ["V5E1"]},
@@ -974,6 +997,28 @@ async def test_live_ccu_tunnel_header_fallback_user_info_and_html_sanitization()
                             {"variant": "VARIANT_GPU", "models": ["H100"]},
                             {"variant": "VARIANT_TPU", "models": None},
                         ],
+                    },
+                )
+            if mode["user_info_mode"] == "service_disabled":
+                return httpx.Response(
+                    403,
+                    json={
+                        "error": {
+                            "code": 403,
+                            "message": (
+                                "Colab Private API has not been used in project 338104998614 "
+                                "before or it is disabled. Enable it by visiting "
+                                "https://console.developers.google.com/apis/api/colab.pa.googleapis.com/overview?project=338104998614 "
+                                "then retry."
+                            ),
+                            "status": "PERMISSION_DENIED",
+                            "details": [
+                                {
+                                    "reason": "SERVICE_DISABLED",
+                                    "metadata": {"service": "colab.pa.googleapis.com"},
+                                }
+                            ],
+                        }
                     },
                 )
             return httpx.Response(
@@ -989,6 +1034,13 @@ async def test_live_ccu_tunnel_header_fallback_user_info_and_html_sanitization()
             )
         return httpx.Response(404, text="Not Found")
 
+    # Verify default config uses /tun/m/ccu-info?authuser=0 and disables private v1/user-info by default
+    from app.core.config import Settings
+
+    default_settings = Settings(_env_file=None)  # type: ignore[call-arg]
+    assert default_settings.colab_ccu_info_url == "https://colab.research.google.com/tun/m/ccu-info?authuser=0"
+    assert default_settings.colab_user_info_url == ""
+
     provider = LiveColabControlProvider(
         base_url="https://colab.mock.test",
         ccu_info_url="https://colab.mock.test/tun/m/ccu-info",
@@ -996,27 +1048,32 @@ async def test_live_ccu_tunnel_header_fallback_user_info_and_html_sanitization()
         transport=httpx.MockTransport(_handler),
     )
     try:
-        # 1) Primary /tun/m/ccu-info fails with HTML 400 (with X-Colab-Tunnel header) -> falls back to /v1/user-info
+        # 1) Primary /tun/m/ccu-info auto-appends authuser=0 without X-Colab-Tunnel;
+        #    on failure, fallback /v1/user-info auto-appends get_ccu_consumption_info=true
         raw = await provider.get_ccu_info("live-tok")
         assert seen_requests == [
-            ("/tun/m/ccu-info", "Google"),
-            ("/v1/user-info", None),
+            ("/tun/m/ccu-info", {"authuser": "0"}, None),
+            ("/v1/user-info", {"get_ccu_consumption_info": "true"}, None),
         ]
         parsed = parse_ccu_payload(raw)
         assert parsed["balance"] == pytest.approx(95.5)
+        assert parsed["consumption_rate_hourly"] == pytest.approx(2.4)
+        assert parsed["assignments_count"] == 1
         assert parsed["eligible_gpus"] == ["T4", "L4", "A100"]
         assert parsed["ineligible_gpus"] == ["H100"]
         assert parsed["eligible_tpus"] == ["V5E1"]
         assert parsed["ineligible_tpus"] == []
 
-        # 2) Subsequent call promotes last-working /v1/user-info directly without hitting broken /tun/m/ccu-info again
+        # 2) Subsequent call promotes last-working /v1/user-info directly
         seen_requests.clear()
         await provider.get_ccu_info("live-tok")
-        assert seen_requests == [("/v1/user-info", None)]
+        assert seen_requests == [
+            ("/v1/user-info", {"get_ccu_consumption_info": "true"}, None),
+        ]
 
-        # 3) If both endpoints fail, error message is concise and contains zero raw HTML
+        # 3) If both endpoints fail with generic 403, error is concise with zero raw HTML
         seen_requests.clear()
-        mode["user_info_ok"] = False
+        mode["user_info_mode"] = "denied"
         with pytest.raises(ColabAPIError) as exc_both:
             await provider.get_ccu_info("live-tok")
         msg = exc_both.value.message
@@ -1027,6 +1084,36 @@ async def test_live_ccu_tunnel_header_fallback_user_info_and_html_sanitization()
         assert "<html" not in msg.lower()
         assert "<!doctype" not in msg.lower()
         assert "<style" not in msg.lower()
+
+        # 4) Colab Private API 403 SERVICE_DISABLED is sanitized cleanly (no truncated URL)
+        #    and suppressed on subsequent fallback polls so we stop hammering unreachable Private API
+        seen_requests.clear()
+        mode["user_info_mode"] = "service_disabled"
+        with pytest.raises(ColabAPIError) as exc_disabled:
+            await provider.get_ccu_info("live-tok")
+        disabled_msg = exc_disabled.value.message
+        assert "SERVICE_DISABLED" in disabled_msg
+        assert "Colab Private API" in disabled_msg
+        assert "console.developers.google" not in disabled_msg
+        assert len(seen_requests) == 2
+
+        seen_requests.clear()
+        with pytest.raises(ColabAPIError):
+            await provider.get_ccu_info("live-tok")
+        # Private API fallback was permanently suppressed; only /tun/m/ccu-info is probed now
+        assert seen_requests == [
+            ("/tun/m/ccu-info", {"authuser": "0"}, None),
+        ]
+
+        # 5) Explicit authuser query param in URL is preserved (not overwritten with 0)
+        seen_requests.clear()
+        mode["tun_ok"] = True
+        provider._ccu_info_url = "https://colab.mock.test/tun/m/ccu-info?authuser=2"
+        ok_raw = await provider.get_ccu_info("live-tok")
+        assert seen_requests == [
+            ("/tun/m/ccu-info", {"authuser": "2"}, None),
+        ]
+        assert parse_ccu_payload(ok_raw)["balance"] == pytest.approx(120.5)
     finally:
         await provider.aclose()
 

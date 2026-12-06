@@ -3,7 +3,7 @@ import html
 import json
 import re
 from typing import Any, Optional
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import uuid
 
 import httpx
@@ -98,6 +98,84 @@ def _endpoint_label(url: str) -> str:
     return parsed.path or url
 
 
+def _prepare_ccu_request_url(url: str) -> str:
+    """Normalizes required query parameters for Colab CCU / user-info endpoints."""
+    parsed = urlsplit(url)
+    path = parsed.path or ""
+    host = (parsed.hostname or "").lower()
+    query_items = parse_qsl(parsed.query, keep_blank_values=True)
+    existing_keys = {k.lower() for k, _ in query_items}
+    changed = False
+
+    # Colab's /tun/* session backend requires authuser=0; omitting it yields HTTP 400.
+    if "/tun/" in path or host == "colab.research.google.com":
+        if "authuser" not in existing_keys:
+            query_items.append(("authuser", "0"))
+            changed = True
+
+    # Colab's v1/user-info endpoint requires get_ccu_consumption_info=true for rate/quota fields.
+    if path.rstrip("/").endswith("/v1/user-info"):
+        if "get_ccu_consumption_info" not in existing_keys:
+            query_items.append(("get_ccu_consumption_info", "true"))
+            changed = True
+
+    if not changed:
+        return url
+    return urlunsplit(
+        (parsed.scheme, parsed.netloc, parsed.path, urlencode(query_items), parsed.fragment)
+    )
+
+
+def _extract_google_error_meta(raw_text: str) -> tuple[str, str, str]:
+    """Returns (reason_or_status, message, service_name) from a Google API JSON error body."""
+    text = (raw_text or "").strip()
+    if not (text.startswith("{") or text.startswith(")]}'")):
+        return "", "", ""
+    cleaned_json = text
+    if cleaned_json.startswith(")]}'"):
+        nl = cleaned_json.find("\n")
+        cleaned_json = (cleaned_json[nl + 1 :] if nl != -1 else cleaned_json[4:]).lstrip()
+    try:
+        parsed = json.loads(cleaned_json)
+    except Exception:
+        return "", "", ""
+    if not isinstance(parsed, dict):
+        return "", "", ""
+    err = parsed.get("error")
+    if not isinstance(err, dict):
+        return "", "", ""
+
+    reason = ""
+    service = ""
+    details = err.get("details")
+    if isinstance(details, list):
+        for d in details:
+            if not isinstance(d, dict):
+                continue
+            if not reason and d.get("reason"):
+                reason = str(d["reason"]).strip()
+            meta = d.get("metadata")
+            if not service and isinstance(meta, dict) and meta.get("service"):
+                service = str(meta["service"]).strip().lower()
+    status_str = str(err.get("status") or "").strip()
+    msg = _WHITESPACE_RE.sub(" ", str(err.get("message") or "")).strip()
+    return (reason or status_str), msg, service
+
+
+def _is_private_api_disabled(url: str, status_code: int, raw_text: str) -> bool:
+    if status_code != 403:
+        return False
+    tag, msg, service = _extract_google_error_meta(raw_text)
+    if tag.upper() not in ("SERVICE_DISABLED", "API_DISABLED", "USER_PROJECT_DENIED"):
+        return False
+    host = (urlsplit(url).hostname or "").lower()
+    return (
+        host == "colab.pa.googleapis.com"
+        or service == "colab.pa.googleapis.com"
+        or "colab private api" in msg.lower()
+    )
+
+
 def sanitize_upstream_error_text(
     raw_text: str,
     status_code: Optional[int] = None,
@@ -112,34 +190,19 @@ def sanitize_upstream_error_text(
         return fallback
 
     # 1) Google API JSON error payload (e.g. colab.pa.googleapis.com / colaboratory.googleapis.com)
-    if text.startswith("{") or text.startswith(")]}'"):
-        cleaned_json = text
-        if cleaned_json.startswith(")]}'"):
-            nl = cleaned_json.find("\n")
-            cleaned_json = (cleaned_json[nl + 1 :] if nl != -1 else cleaned_json[4:]).lstrip()
-        try:
-            parsed = json.loads(cleaned_json)
-            if isinstance(parsed, dict):
-                err = parsed.get("error")
-                if isinstance(err, dict):
-                    reason = ""
-                    details = err.get("details")
-                    if isinstance(details, list):
-                        for d in details:
-                            if isinstance(d, dict) and d.get("reason"):
-                                reason = str(d["reason"]).strip()
-                                break
-                    status_str = str(err.get("status") or "").strip()
-                    msg = _WHITESPACE_RE.sub(" ", str(err.get("message") or "")).strip()
-                    tag = reason or status_str
-                    if tag and msg and tag.lower() not in msg.lower():
-                        return f"{tag}: {msg}"[:160]
-                    if tag:
-                        return tag[:160]
-                    if msg:
-                        return msg[:160]
-        except Exception:
-            pass
+    tag, msg, service = _extract_google_error_meta(text)
+    if tag or msg:
+        if tag.upper() in ("SERVICE_DISABLED", "API_DISABLED", "USER_PROJECT_DENIED") and (
+            service == "colab.pa.googleapis.com" or "colab private api" in msg.lower()
+        ):
+            return f"{tag}: Colab Private API 仅限 Google 官方客户端使用，自建 GCP 项目不可启用"
+        # Trim verbose Google console activation boilerplate so URLs are never sliced mid-domain.
+        msg = re.sub(r"\s*Enable it by visiting\s+https?://.*$", "", msg, flags=re.IGNORECASE).strip()
+        if tag and msg and tag.lower() not in msg.lower():
+            combined = f"{tag}: {msg}"
+        else:
+            combined = tag or msg
+        return (combined[:159] + "…") if len(combined) > 160 else combined
 
     # 2) Google HTML error page (e.g. <!DOCTYPE html>...<title>Error 400 (Bad Request)!!1</title>...)
     is_html = "text/html" in (content_type or "").lower() or bool(_HTML_MARKER_RE.search(text))
@@ -186,6 +249,7 @@ class LiveColabControlProvider(ColabControlProvider):
         self._ccu_info_url = ccu_info_url
         self._user_info_url = user_info_url
         self._preferred_ccu_url: Optional[str] = None
+        self._disabled_fallback_urls: set[str] = set()
         self._transport = transport
         self._client: Optional[httpx.AsyncClient] = None
         self._client_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -298,6 +362,10 @@ class LiveColabControlProvider(ColabControlProvider):
             if url and url not in candidates:
                 candidates.append(url)
 
+        active = [u for u in candidates if u not in self._disabled_fallback_urls]
+        if active:
+            candidates = active
+
         if self._preferred_ccu_url and self._preferred_ccu_url in candidates:
             candidates.remove(self._preferred_ccu_url)
             candidates.insert(0, self._preferred_ccu_url)
@@ -305,19 +373,18 @@ class LiveColabControlProvider(ColabControlProvider):
 
     async def _fetch_ccu_endpoint(self, url: str, access_token: str) -> dict[str, Any]:
         label = _endpoint_label(url)
+        request_url = _prepare_ccu_request_url(url)
         headers = {
             "Authorization": f"Bearer {access_token}",
             "Accept": "application/json",
         }
-        if "/tun/" in (urlsplit(url).path or ""):
-            headers["X-Colab-Tunnel"] = "Google"
 
         client = self._get_client()
         last_exc: Optional[Exception] = None
         for attempt in range(2):
             try:
                 resp = await client.get(
-                    url,
+                    request_url,
                     headers=headers,
                     timeout=15.0,
                     follow_redirects=False,
@@ -349,10 +416,15 @@ class LiveColabControlProvider(ColabControlProvider):
                     if detail and detail != f"HTTP {resp.status_code}"
                     else f"{label}: HTTP {resp.status_code}"
                 )
+                reason = (
+                    "CCU_PRIVATE_API_DISABLED"
+                    if _is_private_api_disabled(url, resp.status_code, resp.text or "")
+                    else "CCU_INFO_UNAVAILABLE"
+                )
                 raise ColabAPIError(
                     msg,
                     status_code=resp.status_code,
-                    reason="CCU_INFO_UNAVAILABLE",
+                    reason=reason,
                 )
 
             raw = (resp.text or "").lstrip()
@@ -385,7 +457,7 @@ class LiveColabControlProvider(ColabControlProvider):
         )
 
     async def get_ccu_info(self, access_token: str) -> dict[str, Any]:
-        """Queries Colab CCU endpoint (/tun/m/ccu-info with X-Colab-Tunnel) and falls back to v1/user-info."""
+        """Queries Colab CCU endpoint (/tun/m/ccu-info?authuser=0) and optional v1/user-info fallback."""
         candidates = self._resolve_ccu_candidates()
         if not candidates:
             raise ColabAPIError(
@@ -411,6 +483,8 @@ class LiveColabControlProvider(ColabControlProvider):
                 errors.append(exc)
                 if self._preferred_ccu_url == url:
                     self._preferred_ccu_url = None
+                if exc.reason == "CCU_PRIVATE_API_DISABLED" and len(candidates) > 1:
+                    self._disabled_fallback_urls.add(url)
 
         if empty_seen:
             return {}
