@@ -1,4 +1,5 @@
 import asyncio
+import json
 from typing import Any, Optional
 from urllib.parse import urlencode
 import uuid
@@ -88,10 +89,12 @@ class LiveColabControlProvider(ColabControlProvider):
     def __init__(
         self,
         base_url: Optional[str] = None,
+        ccu_info_url: Optional[str] = None,
         transport: Optional[httpx.AsyncBaseTransport] = None,
     ) -> None:
         settings = get_settings()
         self.base_url = (base_url or settings.colab_api_base_url).rstrip("/")
+        self._ccu_info_url = ccu_info_url
         self._transport = transport
         self._client: Optional[httpx.AsyncClient] = None
         self._client_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -179,6 +182,86 @@ class LiveColabControlProvider(ColabControlProvider):
 
     async def get_subscription(self, access_token: str) -> dict[str, Any]:
         return await self._request("GET", "/v1beta/subscription", access_token)
+
+    async def get_ccu_info(self, access_token: str) -> dict[str, Any]:
+        """Queries Colab's CCU endpoint (default https://colab.research.google.com/tun/m/ccu-info)."""
+        url = (
+            self._ccu_info_url
+            if self._ccu_info_url is not None
+            else get_settings().colab_ccu_info_url
+        ).strip()
+        if not url:
+            raise ColabAPIError(
+                "Colab CCU info endpoint is disabled (COLAB_CCU_INFO_URL is empty).",
+                status_code=501,
+                reason="CCU_INFO_DISABLED",
+            )
+
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/json",
+        }
+        client = self._get_client()
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            try:
+                resp = await client.get(
+                    url,
+                    headers=headers,
+                    timeout=15.0,
+                    follow_redirects=False,
+                )
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                if attempt == 0:
+                    await asyncio.sleep(0.5)
+                    continue
+                raise ColabAPIError(
+                    f"Network error calling Colab CCU endpoint: {exc}",
+                    status_code=502,
+                    reason="CCU_NETWORK_ERROR",
+                ) from exc
+
+            if resp.status_code in (429, 503) and attempt == 0:
+                await asyncio.sleep(0.8)
+                continue
+
+            if resp.status_code >= 300:
+                snippet = (resp.text or "").strip().replace("\n", " ")[:200]
+                raise ColabAPIError(
+                    f"Colab CCU endpoint returned HTTP {resp.status_code}: {snippet or resp.reason_phrase}",
+                    status_code=resp.status_code,
+                    reason="CCU_INFO_UNAVAILABLE",
+                )
+
+            raw = (resp.text or "").lstrip()
+            if raw.startswith(")]}'"):
+                nl = raw.find("\n")
+                raw = raw[nl + 1 :] if nl != -1 else raw[4:]
+                raw = raw.lstrip()
+            if not raw:
+                return {}
+            try:
+                parsed = json.loads(raw)
+            except ValueError as exc:
+                raise ColabAPIError(
+                    "Colab CCU endpoint returned non-JSON response.",
+                    status_code=502,
+                    reason="CCU_INVALID_RESPONSE",
+                ) from exc
+            if not isinstance(parsed, dict):
+                raise ColabAPIError(
+                    "Colab CCU endpoint returned unexpected payload type.",
+                    status_code=502,
+                    reason="CCU_INVALID_RESPONSE",
+                )
+            return parsed
+
+        raise ColabAPIError(
+            f"Colab CCU endpoint failed: {last_exc}",
+            status_code=503,
+            reason="CCU_INFO_UNAVAILABLE",
+        )
 
     async def list_runtime_specs(self, access_token: str) -> list[dict[str, Any]]:
         data = await self._request("GET", "/v1beta/runtimespecs", access_token)

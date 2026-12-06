@@ -8,13 +8,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlmodel import Session
 
-from app.api.v1 import auth, files_terminal, observability, projects, recipes, runtimes, users
+from app.api.v1 import auth, compute_units, files_terminal, observability, projects, recipes, runtimes, users
 from app.core.config import get_settings
 from app.core.db import get_engine, init_db
 from app.core.events import shutdown_background_tasks
 from app.core.security import bootstrap_initial_admin, is_allowed_http_csrf
 from app.providers.base import ColabAPIError
 from app.providers.registry import registry
+from app.services.compute_units import run_compute_units_poll_pass
 from app.services.monitor import run_monitor_pass
 from app.services.recipes import recover_stale_recipe_sync_state, run_recipe_auto_sync_pass
 from app.services.runtime_service import seed_demo_data_if_empty
@@ -205,6 +206,17 @@ async def _recipe_sync_loop() -> None:
             logger.exception("Unhandled error in background recipe auto-sync loop")
 
 
+async def _compute_units_loop() -> None:
+    while True:
+        await asyncio.sleep(15)
+        try:
+            await run_compute_units_poll_pass()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Unhandled error in background compute units poll loop")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
@@ -216,6 +228,7 @@ async def lifespan(_app: FastAPI):
         asyncio.create_task(_token_refresh_loop(), name="token-refresh-loop"),
         asyncio.create_task(_monitor_loop(), name="monitor-loop"),
         asyncio.create_task(_recipe_sync_loop(), name="recipe-sync-loop"),
+        asyncio.create_task(_compute_units_loop(), name="compute-units-loop"),
     ]
     try:
         yield
@@ -270,6 +283,7 @@ def create_app() -> FastAPI:
     app.include_router(recipes.router)
     app.include_router(files_terminal.router)
     app.include_router(observability.router)
+    app.include_router(compute_units.router)
     return app
 
 

@@ -47,6 +47,14 @@ class ColabControlProvider(ABC):
     async def get_subscription(self, access_token: str) -> dict[str, Any]:
         ...
 
+    async def get_ccu_info(self, access_token: str) -> dict[str, Any]:
+        """Optional Colab Compute Units (CCU) balance and burn-rate query."""
+        raise ColabAPIError(
+            "Compute units endpoint is not supported by this provider.",
+            status_code=501,
+            reason="CCU_INFO_UNSUPPORTED",
+        )
+
     @abstractmethod
     async def list_runtime_specs(self, access_token: str) -> list[dict[str, Any]]:
         ...

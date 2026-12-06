@@ -8,6 +8,7 @@ import {
   AlertTriangle,
   ArrowUpRight,
   Bell,
+  Coins,
   Cpu,
   ExternalLink,
   RefreshCw,
@@ -15,7 +16,13 @@ import {
   Square,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, safeExternalHttpUrl } from "@/lib/api";
+import {
+  api,
+  formatCcuSource,
+  formatComputeUnits,
+  formatDurationHours,
+  safeExternalHttpUrl,
+} from "@/lib/api";
 import type {
   AlertEvent,
   DashboardSummary,
@@ -32,6 +39,7 @@ import { MetricChart } from "@/components/MetricChart";
 import { PageHeader } from "@/components/PageHeader";
 import { StatusBadge } from "@/components/StatusBadge";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -127,6 +135,7 @@ export default function DashboardPage() {
     const unsubscribe = subscribeEvents(
       [
         "metric_sampled",
+        "compute_units_updated",
         "deployment_updated",
         "runtime_updated",
         "runtime_deleted",
@@ -338,6 +347,83 @@ export default function DashboardPage() {
           </>
         )}
       </div>
+
+      {/* Compute Units Summary Strip */}
+      {!loading && summary && (() => {
+        const ccuSource = formatCcuSource(summary.compute_units_source);
+        const lowBal =
+          summary.compute_units_balance !== null &&
+          summary.compute_units_balance <= 20;
+        return (
+          <Card className={cn(lowBal && "border-amber-500/40")}>
+            <CardContent className="flex flex-wrap items-center justify-between gap-4 p-4">
+              <div className="flex items-center gap-3">
+                <div
+                  className={cn(
+                    "flex size-9 shrink-0 items-center justify-center rounded-md border",
+                    lowBal
+                      ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
+                      : "border-border bg-muted/50 text-foreground"
+                  )}
+                >
+                  <Coins className="size-4" />
+                </div>
+                <div className="space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-medium text-foreground">
+                      计算点数用量监测
+                    </span>
+                    <Badge variant={ccuSource.variant} className="px-1.5 py-0 text-[10px]">
+                      {ccuSource.label}
+                    </Badge>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                    <span>
+                      剩余{" "}
+                      <span
+                        className={cn(
+                          "font-mono font-semibold tabular-nums",
+                          lowBal ? "text-amber-300" : "text-foreground"
+                        )}
+                      >
+                        {summary.compute_units_balance !== null
+                          ? `${formatComputeUnits(summary.compute_units_balance, 2)} CU`
+                          : "未校准"}
+                      </span>
+                    </span>
+                    <span>
+                      当前速率{" "}
+                      <span className="font-mono font-medium tabular-nums text-foreground">
+                        {formatComputeUnits(summary.compute_units_rate_hourly, 2)} CU/h
+                      </span>
+                    </span>
+                    <span>
+                      24h 消耗{" "}
+                      <span className="font-mono font-medium tabular-nums text-foreground">
+                        {formatComputeUnits(summary.compute_units_consumed_24h, 2)} CU
+                      </span>
+                    </span>
+                    <span>
+                      预计续航{" "}
+                      <span className="font-mono font-medium tabular-nums text-foreground">
+                        {summary.compute_units_rate_hourly <= 0
+                          ? "空闲无消耗"
+                          : formatDurationHours(summary.compute_units_estimated_remaining_hours)}
+                      </span>
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <Button variant="outline" size="sm" asChild>
+                <Link href="/usage">
+                  查看用量明细
+                  <ArrowUpRight className="size-3.5" />
+                </Link>
+              </Button>
+            </CardContent>
+          </Card>
+        );
+      })()}
 
       {/* Telemetry & Alerts */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">

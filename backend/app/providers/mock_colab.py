@@ -18,6 +18,7 @@ SPEC_CATALOG: list[dict[str, Any]] = [
         "eligible": True,
         "vram_gb": 0,
         "ram_gb": 13,
+        "cu_per_hour": 0.07,
         "label": "CPU Standard (2 vCPU / 13GB RAM)",
     },
     {
@@ -25,6 +26,7 @@ SPEC_CATALOG: list[dict[str, Any]] = [
         "eligible": True,
         "vram_gb": 0,
         "ram_gb": 51,
+        "cu_per_hour": 0.11,
         "label": "CPU High-RAM (8 vCPU / 51GB RAM)",
     },
     {
@@ -32,6 +34,7 @@ SPEC_CATALOG: list[dict[str, Any]] = [
         "eligible": True,
         "vram_gb": 16,
         "ram_gb": 13,
+        "cu_per_hour": 1.76,
         "label": "NVIDIA T4 GPU (16GB VRAM / Standard)",
     },
     {
@@ -39,6 +42,7 @@ SPEC_CATALOG: list[dict[str, Any]] = [
         "eligible": True,
         "vram_gb": 16,
         "ram_gb": 51,
+        "cu_per_hour": 2.18,
         "label": "NVIDIA T4 GPU (16GB VRAM / High-RAM)",
     },
     {
@@ -46,6 +50,7 @@ SPEC_CATALOG: list[dict[str, Any]] = [
         "eligible": True,
         "vram_gb": 24,
         "ram_gb": 53,
+        "cu_per_hour": 4.82,
         "label": "NVIDIA L4 GPU (24GB VRAM / Pro)",
     },
     {
@@ -53,6 +58,7 @@ SPEC_CATALOG: list[dict[str, Any]] = [
         "eligible": True,
         "vram_gb": 40,
         "ram_gb": 83,
+        "cu_per_hour": 11.77,
         "label": "NVIDIA A100 GPU (40GB VRAM / Pro+)",
     },
     {
@@ -60,6 +66,7 @@ SPEC_CATALOG: list[dict[str, Any]] = [
         "eligible": True,
         "vram_gb": 80,
         "ram_gb": 167,
+        "cu_per_hour": 18.05,
         "label": "NVIDIA H100 GPU (80GB VRAM / Pro+)",
     },
     {
@@ -67,6 +74,7 @@ SPEC_CATALOG: list[dict[str, Any]] = [
         "eligible": True,
         "vram_gb": 64,
         "ram_gb": 334,
+        "cu_per_hour": 1.96,
         "label": "TPU v2-8 (64GB HBM)",
     },
     {
@@ -74,9 +82,64 @@ SPEC_CATALOG: list[dict[str, Any]] = [
         "eligible": True,
         "vram_gb": 32,
         "ram_gb": 170,
+        "cu_per_hour": 5.37,
         "label": "TPU v6e-1 (32GB HBM / Pro+)",
     },
 ]
+
+_FALLBACK_ACCEL_CU_RATES: dict[str, float] = {
+    "T4": 1.76,
+    "V100": 5.36,
+    "L4": 4.82,
+    "A100": 11.77,
+    "H100": 18.05,
+    "V2_8": 1.96,
+    "V5E_1": 3.20,
+    "V6E_1": 5.37,
+}
+
+
+def spec_rate_key(variant: str, accelerator: str, shape: str) -> str:
+    clean_variant = (variant or "VARIANT_CPU").strip().upper()
+    clean_accel = (accelerator or "").strip().upper() if clean_variant != "VARIANT_CPU" else ""
+    clean_shape = (shape or "SHAPE_STANDARD").strip().upper()
+    return f"{clean_variant}:{clean_accel}:{clean_shape}"
+
+
+def lookup_spec_cu_rate(
+    variant: str,
+    accelerator: str,
+    shape: str,
+    custom_rates: Optional[dict[str, float]] = None,
+) -> float:
+    clean_variant = (variant or "VARIANT_CPU").strip().upper()
+    clean_accel = (accelerator or "").strip().upper() if clean_variant != "VARIANT_CPU" else ""
+    clean_shape = (shape or "SHAPE_STANDARD").strip().upper()
+
+    if custom_rates:
+        full_key = spec_rate_key(clean_variant, clean_accel, clean_shape)
+        if full_key in custom_rates:
+            return float(custom_rates[full_key])
+        if clean_accel and clean_accel in custom_rates:
+            return float(custom_rates[clean_accel])
+
+    for item in SPEC_CATALOG:
+        k = item["key"]
+        if (
+            k["variant"] == clean_variant
+            and k["accelerator"] == clean_accel
+            and k["shape"] == clean_shape
+        ):
+            return float(item["cu_per_hour"])
+
+    if clean_variant == "VARIANT_CPU":
+        return 0.11 if clean_shape == "SHAPE_HIGHMEM" else 0.07
+    base = _FALLBACK_ACCEL_CU_RATES.get(clean_accel)
+    if base is not None:
+        if clean_shape == "SHAPE_HIGHMEM" and clean_accel in ("T4", "L4"):
+            return round(base * 1.2, 2)
+        return base
+    return 2.0 if clean_variant == "VARIANT_GPU" else 2.5
 
 
 def lookup_spec_meta(variant: str, accelerator: str, shape: str) -> dict[str, Any]:
@@ -87,6 +150,7 @@ def lookup_spec_meta(variant: str, accelerator: str, shape: str) -> dict[str, An
     return {
         "vram_gb": 16 if variant == "VARIANT_GPU" else 0,
         "ram_gb": 51 if shape == "SHAPE_HIGHMEM" else 13,
+        "cu_per_hour": lookup_spec_cu_rate(variant, accelerator, shape),
         "label": f"{variant.replace('VARIANT_', '')} {accelerator} ({shape.replace('SHAPE_', '')})".strip(),
     }
 
@@ -101,6 +165,42 @@ class MockColabControlProvider(ColabControlProvider):
         self._runtimes: dict[str, dict[str, Any]] = {}
         self._operations: dict[str, dict[str, Any]] = {}
         self._subscription_tier = "SUBSCRIPTION_TIER_PRO_PLUS"
+        self._ccu_balance: float = 500.0
+        self._ccu_last_tick_at: datetime = datetime.now(timezone.utc)
+        self._ccu_free_quota_remaining: float = 100.0
+        self._ccu_free_quota_refill_at: datetime = datetime.now(timezone.utc) + timedelta(hours=12)
+
+    def _current_mock_burn_rate(self) -> float:
+        total = 0.0
+        for rt in self._runtimes.values():
+            spec = rt.get("runtimeSpec") or {}
+            total += lookup_spec_cu_rate(
+                spec.get("variant", "VARIANT_CPU"),
+                spec.get("accelerator", ""),
+                spec.get("shape", "SHAPE_STANDARD"),
+            )
+        return round(total, 4)
+
+    def _advance_mock_ccu(self) -> float:
+        now = datetime.now(timezone.utc)
+        elapsed_sec = max(0.0, (now - self._ccu_last_tick_at).total_seconds())
+        elapsed_sec = min(elapsed_sec, 3600.0)
+        rate = self._current_mock_burn_rate()
+        if elapsed_sec > 0 and rate > 0:
+            consumed = rate * (elapsed_sec / 3600.0)
+            self._ccu_balance = max(0.0, self._ccu_balance - consumed)
+        self._ccu_last_tick_at = now
+        return rate
+
+    def set_ccu_balance(self, balance: float) -> None:
+        self._ccu_balance = max(0.0, float(balance))
+        self._ccu_last_tick_at = datetime.now(timezone.utc)
+
+    def reset_ccu_state(self, balance: float = 500.0) -> None:
+        self._ccu_balance = max(0.0, float(balance))
+        self._ccu_last_tick_at = datetime.now(timezone.utc)
+        self._ccu_free_quota_remaining = 100.0
+        self._ccu_free_quota_refill_at = datetime.now(timezone.utc) + timedelta(hours=12)
 
     @property
     def root_dir(self) -> Path:
@@ -155,6 +255,22 @@ class MockColabControlProvider(ColabControlProvider):
         return {
             "name": "subscription",
             "tier": self._subscription_tier,
+        }
+
+    async def get_ccu_info(self, access_token: str) -> dict[str, Any]:
+        rate = self._advance_mock_ccu()
+        return {
+            "currentBalance": round(self._ccu_balance, 4),
+            "consumptionRateHourly": round(rate, 4),
+            "assignmentsCount": len(self._runtimes),
+            "eligibleGpus": ["T4", "L4", "A100", "H100"],
+            "ineligibleGpus": [],
+            "eligibleTpus": ["V2_8", "V6E_1"],
+            "ineligibleTpus": [],
+            "freeCcuQuotaInfo": {
+                "remainingTokens": str(int(self._ccu_free_quota_remaining)),
+                "nextRefillTimestampSec": int(self._ccu_free_quota_refill_at.timestamp()),
+            },
         }
 
     async def list_runtime_specs(self, access_token: str) -> list[dict[str, Any]]:
@@ -223,6 +339,7 @@ class MockColabControlProvider(ColabControlProvider):
             "version": "colab-2026.12-py312",
             "connectionInfo": self._issue_connection_info(rid),
         }
+        self._advance_mock_ccu()
         self._runtimes[resource_name] = runtime_obj
 
         op_obj = {
@@ -245,6 +362,7 @@ class MockColabControlProvider(ColabControlProvider):
             if allow_missing:
                 return
             raise ColabAPIError(f"Runtime {name} not found", status_code=404, reason="NOT_FOUND")
+        self._advance_mock_ccu()
         self._runtimes.pop(name, None)
         fs_dir = self.root_dir / name.split("/")[-1]
         if fs_dir.exists():

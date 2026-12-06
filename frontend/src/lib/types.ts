@@ -16,6 +16,7 @@ export interface RuntimeSpec {
   eligible: boolean;
   vram_gb: number | null;
   ram_gb: number | null;
+  estimated_cu_per_hour: number;
   label: string;
 }
 
@@ -51,6 +52,8 @@ export interface RuntimeItem {
   created_at: string;
   latest_metric: MetricSample | null;
   active_deployments: number;
+  estimated_cu_per_hour: number;
+  consumed_cu: number;
 }
 
 export interface DeploymentItem {
@@ -121,10 +124,19 @@ export interface FileEntry {
   mimetype: string | null;
 }
 
+export type AlertRuleType =
+  | "RUNTIME_LOST"
+  | "GPU_MEM_HIGH"
+  | "JOB_FAILED"
+  | "HEALTH_FAILED"
+  | "CCU_BALANCE_LOW"
+  | "CCU_BURN_RATE_HIGH"
+  | "CCU_DAILY_USAGE_HIGH";
+
 export interface AlertRule {
   id: string;
   name: string;
-  rule_type: "RUNTIME_LOST" | "GPU_MEM_HIGH" | "JOB_FAILED" | "HEALTH_FAILED";
+  rule_type: AlertRuleType;
   threshold: number;
   webhook_url: string;
   enabled: boolean;
@@ -145,6 +157,8 @@ export interface AlertEvent {
   created_at: string;
 }
 
+export type ComputeUnitSource = "live_api" | "estimated" | "mock";
+
 export interface DashboardSummary {
   total_runtimes: number;
   ready_runtimes: number;
@@ -154,6 +168,11 @@ export interface DashboardSummary {
   avg_gpu_util_pct: number;
   total_vram_used_mb: number;
   total_vram_total_mb: number;
+  compute_units_balance: number | null;
+  compute_units_rate_hourly: number;
+  compute_units_consumed_24h: number;
+  compute_units_estimated_remaining_hours: number | null;
+  compute_units_source: ComputeUnitSource | string;
 }
 
 export type UserRole = "admin" | "operator" | "viewer";
@@ -291,4 +310,117 @@ export interface RecipeLaunchResponse {
   project: ProjectItem;
   deployment: DeploymentItem | null;
   reused_project: boolean;
+}
+
+export interface ComputeUnitConfig {
+  mode: "mock" | "live";
+  poll_interval_seconds: number;
+  daily_budget_cu: number | null;
+  monthly_budget_cu: number | null;
+  manual_balance_cu: number | null;
+  manual_balance_updated_at: string | null;
+  unit_price_usd: number;
+  custom_rates: Record<string, number>;
+  updated_at: string;
+}
+
+export interface ComputeUnitConfigUpdate {
+  poll_interval_seconds?: number;
+  daily_budget_cu?: number | null;
+  monthly_budget_cu?: number | null;
+  manual_balance_cu?: number | null;
+  unit_price_usd?: number;
+  custom_rates?: Record<string, number>;
+}
+
+export interface ComputeUnitSample {
+  ts: string;
+  source: ComputeUnitSource;
+  balance: number | null;
+  consumption_rate_hourly: number;
+  estimated_rate_hourly: number;
+  active_assignments: number;
+  consumed_cu: number;
+  free_quota_remaining: number | null;
+  api_error: string;
+}
+
+export interface ComputeUnitBucket {
+  bucket_start: string;
+  label: string;
+  consumed_cu: number;
+  avg_rate_hourly: number;
+  end_balance: number | null;
+  sample_count: number;
+}
+
+export interface RuntimeComputeUsage {
+  runtime_id: string;
+  resource_name: string;
+  display_name: string;
+  variant: string;
+  accelerator: string;
+  shape: string;
+  status: string;
+  estimated_rate_hourly: number;
+  total_consumed_cu: number;
+  estimated_cost_usd: number;
+  active_seconds: number;
+  share_pct: number;
+  started_at: string;
+  ended_at: string | null;
+  last_accounted_at: string;
+}
+
+export interface HardwareRateItem {
+  rate_key: string;
+  variant: string;
+  accelerator: string;
+  shape: string;
+  label: string;
+  default_cu_per_hour: number;
+  effective_cu_per_hour: number;
+  is_overridden: boolean;
+  estimated_usd_per_hour: number;
+  eligible: boolean | null;
+}
+
+export interface ComputeUnitsOverview {
+  mode: "mock" | "live";
+  account_email: string | null;
+  subscription_tier: string;
+  source: ComputeUnitSource;
+  balance: number | null;
+  consumption_rate_hourly: number;
+  estimated_rate_hourly: number;
+  active_assignments: number;
+  estimated_remaining_hours: number | null;
+  consumed_1h: number;
+  consumed_24h: number;
+  consumed_7d: number;
+  consumed_30d: number;
+  estimated_cost_24h_usd: number;
+  estimated_cost_30d_usd: number;
+  daily_budget_cu: number | null;
+  monthly_budget_cu: number | null;
+  daily_budget_used_pct: number | null;
+  monthly_budget_used_pct: number | null;
+  unit_price_usd: number;
+  free_quota_remaining: number | null;
+  free_quota_next_refill_at: string | null;
+  eligible_gpus: string[];
+  ineligible_gpus: string[];
+  eligible_tpus: string[];
+  ineligible_tpus: string[];
+  last_sampled_at: string | null;
+  api_error: string;
+  config: ComputeUnitConfig;
+  runtime_breakdown: RuntimeComputeUsage[];
+  rate_catalog: HardwareRateItem[];
+}
+
+export interface ComputeUnitsHistory {
+  hours: number;
+  samples: ComputeUnitSample[];
+  buckets: ComputeUnitBucket[];
 }

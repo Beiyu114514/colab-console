@@ -1,9 +1,11 @@
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import RedirectResponse
 from sqlmodel import Session, select
 
 from app.core.config import get_settings
-from app.core.db import get_session
+from app.core.db import get_engine, get_session
 from app.core.security import require_admin, require_viewer
 from app.models.entities import OAuthAccount, User
 from app.models.schemas import ModeSwitchIn, SystemStatusOut
@@ -15,8 +17,10 @@ from app.services.auth_service import (
     get_active_account,
     validate_oauth_state,
 )
+from app.services.compute_units import sample_compute_units
 from app.services.runtime_service import seed_demo_data_if_empty, sync_runtimes_from_provider
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
 
@@ -80,6 +84,11 @@ async def google_callback(
         await sync_runtimes_from_provider(session)
     except Exception:
         pass
+    try:
+        with Session(get_engine()) as sample_session:
+            await sample_compute_units(sample_session, mode="live", publish_event=True)
+    except Exception as exc:
+        logger.warning("Initial live compute units sample after OAuth failed: %s", exc)
     return RedirectResponse(url=f"{settings.frontend_url.rstrip('/')}/?auth=ok")
 
 

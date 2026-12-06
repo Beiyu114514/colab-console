@@ -1,10 +1,11 @@
 import asyncio
 from datetime import timedelta
 import json
+import math
 
 from fastapi import APIRouter, Depends, Query, Request
-from pydantic import BaseModel
-from sqlalchemy import func, or_, update
+from pydantic import BaseModel, field_validator
+from sqlalchemy import and_, func, not_, or_, update
 from sqlmodel import Session, select
 from sse_starlette.sse import EventSourceResponse
 
@@ -16,6 +17,7 @@ from app.models.schemas import AlertEventOut, AlertRuleCreateIn, AlertRuleOut, D
 from app.providers.base import ColabAPIError
 from app.providers.registry import registry
 from app.services.alert_service import validate_webhook_url
+from app.services.compute_units import get_dashboard_compute_units_snapshot
 
 router = APIRouter(prefix="/api/v1", tags=["observability"])
 
@@ -24,6 +26,13 @@ class AlertRuleToggleIn(BaseModel):
     enabled: bool
     threshold: float | None = None
     webhook_url: str | None = None
+
+    @field_validator("threshold")
+    @classmethod
+    def _validate_threshold(cls, value: float | None) -> float | None:
+        if value is not None and (not math.isfinite(value) or value < 0):
+            raise ValueError("threshold must be a finite non-negative number.")
+        return value
 
 
 @router.get("/dashboard/summary", response_model=DashboardSummaryOut)
@@ -47,12 +56,25 @@ def get_dashboard_summary(
     total_projects = int(session.exec(select(func.count(Project.id))).one() or 0)
 
     mode_all_rt_ids_subq = select(RuntimeRecord.id).where(RuntimeRecord.provider_mode == mode)
+    if mode == "live":
+        global_alert_cond = and_(
+            AlertEvent.runtime_id.is_(None),  # type: ignore[union-attr]
+            not_(AlertEvent.title.startswith("[Sandbox] ")),  # type: ignore[attr-defined]
+        )
+    else:
+        global_alert_cond = and_(
+            AlertEvent.runtime_id.is_(None),  # type: ignore[union-attr]
+            or_(
+                not_(AlertEvent.rule_type.startswith("CCU_")),  # type: ignore[attr-defined]
+                AlertEvent.title.startswith("[Sandbox] "),  # type: ignore[attr-defined]
+            ),
+        )
     active_alerts_24h = int(
         session.exec(
             select(func.count(AlertEvent.id)).where(
                 AlertEvent.created_at >= utcnow() - timedelta(hours=24),
                 or_(
-                    AlertEvent.runtime_id.is_(None),  # type: ignore[union-attr]
+                    global_alert_cond,
                     AlertEvent.runtime_id.in_(mode_all_rt_ids_subq),  # type: ignore[attr-defined]
                 ),
             )
@@ -96,6 +118,7 @@ def get_dashboard_summary(
                 vram_total += m.gpu_mem_total_mb
 
     avg_gpu = round(sum(utils) / len(utils), 1) if utils else 0.0
+    ccu_snap = get_dashboard_compute_units_snapshot(session, mode)
     return DashboardSummaryOut(
         total_runtimes=len(runtimes),
         ready_runtimes=len(ready_runtimes),
@@ -105,6 +128,7 @@ def get_dashboard_summary(
         avg_gpu_util_pct=avg_gpu,
         total_vram_used_mb=round(vram_used, 1),
         total_vram_total_mb=round(vram_total, 1),
+        **ccu_snap,
     )
 
 

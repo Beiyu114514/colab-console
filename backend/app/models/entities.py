@@ -150,7 +150,7 @@ class AlertRule(SQLModel, table=True):
 
     id: str = Field(default_factory=lambda: new_id("alr"), primary_key=True)
     name: str
-    rule_type: str  # RUNTIME_LOST | GPU_MEM_HIGH | JOB_FAILED | HEALTH_FAILED
+    rule_type: str  # RUNTIME_LOST | GPU_MEM_HIGH | JOB_FAILED | HEALTH_FAILED | CCU_BALANCE_LOW | CCU_BURN_RATE_HIGH | CCU_DAILY_USAGE_HIGH
     threshold: float = 90.0
     webhook_url: str = ""
     enabled: bool = Field(default=True)
@@ -226,4 +226,61 @@ class RecipeSyncState(SQLModel, table=True):
     updated_count: int = Field(default=0)
     removed_count: int = Field(default=0)
     synced_catalog_json: str = Field(default="")
+    updated_at: datetime = Field(default_factory=utcnow, sa_type=UTCDateTime)
+
+
+class ComputeUnitSample(SQLModel, table=True):
+    __tablename__ = "compute_unit_samples"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    ts: datetime = Field(default_factory=utcnow, index=True, sa_type=UTCDateTime)
+    provider_mode: str = Field(default="mock", index=True)  # mock | live
+    account_email: str = Field(default="")
+    subscription_tier: str = Field(default="SUBSCRIPTION_TIER_FREE")
+    source: str = Field(default="estimated")  # live_api | estimated | mock
+    balance: Optional[float] = Field(default=None)
+    consumption_rate_hourly: float = Field(default=0.0)
+    estimated_rate_hourly: float = Field(default=0.0)
+    active_assignments: int = Field(default=0)
+    consumed_cu: float = Field(default=0.0)
+    free_quota_remaining: Optional[float] = Field(default=None)
+    free_quota_next_refill_at: Optional[datetime] = Field(default=None, sa_type=UTCDateTime)
+    eligible_gpus_json: str = Field(default="[]")
+    ineligible_gpus_json: str = Field(default="[]")
+    eligible_tpus_json: str = Field(default="[]")
+    ineligible_tpus_json: str = Field(default="[]")
+    api_error: str = Field(default="")
+
+
+class RuntimeComputeUsage(SQLModel, table=True):
+    __tablename__ = "compute_unit_runtime_usage"
+
+    runtime_id: str = Field(primary_key=True)
+    resource_name: str = Field(default="")
+    runtime_display_name: str = Field(default="")
+    provider_mode: str = Field(default="mock", index=True)  # mock | live
+    variant: str = Field(default="VARIANT_GPU")
+    accelerator: str = Field(default="")
+    shape: str = Field(default="SHAPE_STANDARD")
+    status: str = Field(default="READY")  # READY | UNREACHABLE | DELETED
+    estimated_rate_hourly: float = Field(default=0.0)
+    total_consumed_cu: float = Field(default=0.0)
+    active_seconds: float = Field(default=0.0)
+    started_at: datetime = Field(default_factory=utcnow, sa_type=UTCDateTime)
+    last_accounted_at: datetime = Field(default_factory=utcnow, sa_type=UTCDateTime)
+    ended_at: Optional[datetime] = Field(default=None, sa_type=UTCDateTime)
+    updated_at: datetime = Field(default_factory=utcnow, sa_type=UTCDateTime)
+
+
+class ComputeUnitConfig(SQLModel, table=True):
+    __tablename__ = "compute_unit_configs"
+
+    mode: str = Field(primary_key=True)  # mock | live
+    poll_interval_seconds: int = Field(default=60)
+    daily_budget_cu: Optional[float] = Field(default=None)
+    monthly_budget_cu: Optional[float] = Field(default=None)
+    manual_balance_cu: Optional[float] = Field(default=None)
+    manual_balance_updated_at: Optional[datetime] = Field(default=None, sa_type=UTCDateTime)
+    unit_price_usd: float = Field(default=0.10)
+    custom_rates_json: str = Field(default="{}")
     updated_at: datetime = Field(default_factory=utcnow, sa_type=UTCDateTime)

@@ -1,5 +1,5 @@
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta
 import ipaddress
 import logging
 import socket
@@ -7,6 +7,7 @@ from typing import Optional, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
+from sqlalchemy import not_
 from sqlmodel import Session, select
 
 from app.core.config import get_settings
@@ -15,6 +16,9 @@ from app.models.entities import AlertEvent, AlertRule, utcnow
 from app.providers.base import ColabAPIError
 
 logger = logging.getLogger(__name__)
+
+_SANDBOX_TITLE_PREFIX = "[Sandbox] "
+_MOCK_RULE_LAST_TRIGGERED: dict[str, datetime] = {}
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".localdomain")
@@ -155,6 +159,8 @@ async def trigger_alert(
     deployment_id: Optional[str] = None,
     cooldown_seconds: int = 120,
     matched_rules: Optional[Sequence[AlertRule]] = None,
+    deliver_webhook: bool = True,
+    cooldown_scope: Optional[str] = None,
 ) -> Optional[AlertEvent]:
     if matched_rules is not None:
         rules = [r for r in matched_rules if r.enabled]
@@ -172,14 +178,17 @@ async def trigger_alert(
 
     # Check cooldown per matched rule so a lower-threshold rule firing does not suppress
     # a higher-threshold rule breaching within the same cooldown window.
-    recent_events = session.exec(
-        select(AlertEvent).where(
-            AlertEvent.rule_type == rule_type,
-            AlertEvent.runtime_id == runtime_id,
-            AlertEvent.deployment_id == deployment_id,
-            AlertEvent.created_at >= cutoff,
-        )
-    ).all()
+    recent_stmt = select(AlertEvent).where(
+        AlertEvent.rule_type == rule_type,
+        AlertEvent.runtime_id == runtime_id,
+        AlertEvent.deployment_id == deployment_id,
+        AlertEvent.created_at >= cutoff,
+    )
+    if cooldown_scope == "mock":
+        recent_stmt = recent_stmt.where(AlertEvent.title.startswith(_SANDBOX_TITLE_PREFIX))  # type: ignore[attr-defined]
+    elif cooldown_scope == "live":
+        recent_stmt = recent_stmt.where(not_(AlertEvent.title.startswith(_SANDBOX_TITLE_PREFIX)))  # type: ignore[attr-defined]
+    recent_events = session.exec(recent_stmt).all()
     recent_rule_ids = {ev.rule_id for ev in recent_events if ev.rule_id}
     has_recent_for_target = bool(recent_events)
 
@@ -187,8 +196,13 @@ async def trigger_alert(
     for r in rules:
         if r.id in recent_rule_ids:
             continue
-        if has_recent_for_target and r.last_triggered_at is not None and r.last_triggered_at >= cutoff:
-            continue
+        if cooldown_scope == "mock":
+            mock_last = _MOCK_RULE_LAST_TRIGGERED.get(r.id)
+            if has_recent_for_target and mock_last is not None and mock_last >= cutoff:
+                continue
+        else:
+            if has_recent_for_target and r.last_triggered_at is not None and r.last_triggered_at >= cutoff:
+                continue
         eligible_rules.append(r)
 
     if not eligible_rules:
@@ -197,12 +211,15 @@ async def trigger_alert(
     matching_rule = eligible_rules[0]
     delivered = False
     for r in eligible_rules:
-        if r.webhook_url:
+        if deliver_webhook and r.webhook_url:
             ok = await _deliver_webhook(r.webhook_url, severity, rule_type, title, detail)
             if ok:
                 delivered = True
-        r.last_triggered_at = now
-        session.add(r)
+        if cooldown_scope == "mock":
+            _MOCK_RULE_LAST_TRIGGERED[r.id] = now
+        else:
+            r.last_triggered_at = now
+            session.add(r)
 
     ev = AlertEvent(
         rule_id=matching_rule.id,

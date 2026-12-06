@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import math
 from typing import Annotated, Literal, Optional, Union
 
 from pydantic import AfterValidator, BaseModel, Field, PlainSerializer, field_validator
@@ -39,6 +40,7 @@ class RuntimeSpecOut(BaseModel):
     eligible: bool
     vram_gb: Optional[int] = None
     ram_gb: Optional[int] = None
+    estimated_cu_per_hour: float = 0.0
     label: str
 
 
@@ -82,6 +84,8 @@ class RuntimeOut(BaseModel):
     created_at: UTCDatetime
     latest_metric: Optional[LatestMetricOut] = None
     active_deployments: int = 0
+    estimated_cu_per_hour: float = 0.0
+    consumed_cu: float = 0.0
 
 
 class ProjectCreateIn(BaseModel):
@@ -220,12 +224,30 @@ class FileEntryOut(BaseModel):
     mimetype: Optional[str] = None
 
 
+AlertRuleType = Literal[
+    "RUNTIME_LOST",
+    "GPU_MEM_HIGH",
+    "JOB_FAILED",
+    "HEALTH_FAILED",
+    "CCU_BALANCE_LOW",
+    "CCU_BURN_RATE_HIGH",
+    "CCU_DAILY_USAGE_HIGH",
+]
+
+
 class AlertRuleCreateIn(BaseModel):
     name: str
-    rule_type: Literal["RUNTIME_LOST", "GPU_MEM_HIGH", "JOB_FAILED", "HEALTH_FAILED"]
+    rule_type: AlertRuleType
     threshold: float = 90.0
     webhook_url: str = ""
     enabled: bool = True
+
+    @field_validator("threshold")
+    @classmethod
+    def _validate_threshold(cls, value: float) -> float:
+        if not math.isfinite(value) or value < 0:
+            raise ValueError("threshold must be a finite non-negative number.")
+        return value
 
 
 class AlertRuleOut(BaseModel):
@@ -261,6 +283,11 @@ class DashboardSummaryOut(BaseModel):
     avg_gpu_util_pct: float
     total_vram_used_mb: float
     total_vram_total_mb: float
+    compute_units_balance: Optional[float] = None
+    compute_units_rate_hourly: float = 0.0
+    compute_units_consumed_24h: float = 0.0
+    compute_units_estimated_remaining_hours: Optional[float] = None
+    compute_units_source: str = "estimated"
 
 
 class ModeSwitchIn(BaseModel):
@@ -445,6 +472,167 @@ class RecipeLaunchOut(BaseModel):
     project: ProjectOut
     deployment: Optional[DeploymentOut] = None
     reused_project: bool = False
+
+
+ComputeUnitSource = Literal["live_api", "estimated", "mock"]
+
+
+class ComputeUnitConfigOut(BaseModel):
+    mode: Literal["mock", "live"]
+    poll_interval_seconds: int
+    daily_budget_cu: Optional[float] = None
+    monthly_budget_cu: Optional[float] = None
+    manual_balance_cu: Optional[float] = None
+    manual_balance_updated_at: Optional[UTCDatetime] = None
+    unit_price_usd: float
+    custom_rates: dict[str, float] = Field(default_factory=dict)
+    updated_at: UTCDatetime
+
+
+class ComputeUnitConfigUpdateIn(BaseModel):
+    poll_interval_seconds: Optional[int] = Field(default=None, ge=15, le=3600)
+    daily_budget_cu: Optional[float] = None
+    monthly_budget_cu: Optional[float] = None
+    manual_balance_cu: Optional[float] = None
+    unit_price_usd: Optional[float] = None
+    custom_rates: Optional[dict[str, float]] = None
+
+    @field_validator("daily_budget_cu", "monthly_budget_cu")
+    @classmethod
+    def _validate_positive_budget(cls, value: Optional[float]) -> Optional[float]:
+        if value is None:
+            return None
+        if not math.isfinite(value) or value <= 0 or value > 1_000_000:
+            raise ValueError("Budget must be a finite number in (0, 1,000,000].")
+        return round(float(value), 4)
+
+    @field_validator("manual_balance_cu")
+    @classmethod
+    def _validate_non_negative_balance(cls, value: Optional[float]) -> Optional[float]:
+        if value is None:
+            return None
+        if not math.isfinite(value) or value < 0 or value > 1_000_000:
+            raise ValueError("manual_balance_cu must be a finite number between 0 and 1,000,000.")
+        return round(float(value), 4)
+
+    @field_validator("unit_price_usd")
+    @classmethod
+    def _validate_unit_price(cls, value: Optional[float]) -> Optional[float]:
+        if value is None:
+            return None
+        if not math.isfinite(value) or value <= 0 or value > 100:
+            raise ValueError("unit_price_usd must be a finite number in (0, 100].")
+        return round(float(value), 4)
+
+    @field_validator("custom_rates")
+    @classmethod
+    def _validate_custom_rates(cls, value: Optional[dict[str, float]]) -> Optional[dict[str, float]]:
+        if value is None:
+            return None
+        if len(value) > 50:
+            raise ValueError("At most 50 custom hardware rates are allowed.")
+        cleaned: dict[str, float] = {}
+        for raw_k, raw_v in value.items():
+            k = str(raw_k).strip().upper()
+            if not k or len(k) > 80:
+                raise ValueError("Invalid hardware rate key.")
+            v = float(raw_v)
+            if not math.isfinite(v) or v < 0 or v > 1000:
+                raise ValueError(f"Rate for {k} must be a finite number between 0 and 1000.")
+            cleaned[k] = round(v, 4)
+        return cleaned
+
+
+class ComputeUnitSampleOut(BaseModel):
+    ts: UTCDatetime
+    source: ComputeUnitSource
+    balance: Optional[float] = None
+    consumption_rate_hourly: float
+    estimated_rate_hourly: float
+    active_assignments: int
+    consumed_cu: float
+    free_quota_remaining: Optional[float] = None
+    api_error: str = ""
+
+
+class ComputeUnitBucketOut(BaseModel):
+    bucket_start: UTCDatetime
+    label: str
+    consumed_cu: float
+    avg_rate_hourly: float
+    end_balance: Optional[float] = None
+    sample_count: int
+
+
+class RuntimeComputeUsageOut(BaseModel):
+    runtime_id: str
+    resource_name: str
+    display_name: str
+    variant: str
+    accelerator: str
+    shape: str
+    status: str
+    estimated_rate_hourly: float
+    total_consumed_cu: float
+    estimated_cost_usd: float
+    active_seconds: float
+    share_pct: float = 0.0
+    started_at: UTCDatetime
+    ended_at: Optional[UTCDatetime] = None
+    last_accounted_at: UTCDatetime
+
+
+class HardwareRateOut(BaseModel):
+    rate_key: str
+    variant: str
+    accelerator: str
+    shape: str
+    label: str
+    default_cu_per_hour: float
+    effective_cu_per_hour: float
+    is_overridden: bool = False
+    estimated_usd_per_hour: float
+    eligible: Optional[bool] = None
+
+
+class ComputeUnitsOverviewOut(BaseModel):
+    mode: Literal["mock", "live"]
+    account_email: Optional[str] = None
+    subscription_tier: str = "SUBSCRIPTION_TIER_FREE"
+    source: ComputeUnitSource = "estimated"
+    balance: Optional[float] = None
+    consumption_rate_hourly: float = 0.0
+    estimated_rate_hourly: float = 0.0
+    active_assignments: int = 0
+    estimated_remaining_hours: Optional[float] = None
+    consumed_1h: float = 0.0
+    consumed_24h: float = 0.0
+    consumed_7d: float = 0.0
+    consumed_30d: float = 0.0
+    estimated_cost_24h_usd: float = 0.0
+    estimated_cost_30d_usd: float = 0.0
+    daily_budget_cu: Optional[float] = None
+    monthly_budget_cu: Optional[float] = None
+    daily_budget_used_pct: Optional[float] = None
+    monthly_budget_used_pct: Optional[float] = None
+    unit_price_usd: float = 0.10
+    free_quota_remaining: Optional[float] = None
+    free_quota_next_refill_at: Optional[UTCDatetime] = None
+    eligible_gpus: list[str] = Field(default_factory=list)
+    ineligible_gpus: list[str] = Field(default_factory=list)
+    eligible_tpus: list[str] = Field(default_factory=list)
+    ineligible_tpus: list[str] = Field(default_factory=list)
+    last_sampled_at: Optional[UTCDatetime] = None
+    api_error: str = ""
+    config: ComputeUnitConfigOut
+    runtime_breakdown: list[RuntimeComputeUsageOut] = Field(default_factory=list)
+    rate_catalog: list[HardwareRateOut] = Field(default_factory=list)
+
+
+class ComputeUnitsHistoryOut(BaseModel):
+    hours: int
+    samples: list[ComputeUnitSampleOut] = Field(default_factory=list)
+    buckets: list[ComputeUnitBucketOut] = Field(default_factory=list)
 
 
 ProjectOut.model_rebuild()

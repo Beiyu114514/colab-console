@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import logging
 from typing import Optional
 
 from sqlmodel import Session, select
@@ -11,6 +12,9 @@ from app.models.entities import Deployment, RuntimeRecord, utcnow
 from app.providers.base import ColabAPIError, ColabControlProvider
 from app.services.alert_service import trigger_alert
 from app.services.auth_service import get_valid_access_token
+from app.services.compute_units import sample_compute_units, settle_runtime_usage_with_delta
+
+logger = logging.getLogger(__name__)
 
 
 def parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
@@ -90,6 +94,12 @@ async def refresh_single_runtime_token(
             runtime.updated_at = utcnow()
             session.add(runtime)
             session.commit()
+            settled_cu = 0.0
+            try:
+                _, settled_cu = settle_runtime_usage_with_delta(session, runtime, final_status="UNREACHABLE")
+            except Exception as exc:
+                logger.warning("Failed to settle usage for unreachable runtime %s: %s", runtime.id, exc)
+                session.rollback()
             await mark_runtime_deployments_lost(session, runtime)
             await trigger_alert(
                 session,
@@ -103,6 +113,16 @@ async def refresh_single_runtime_token(
                 "runtime_lost",
                 {"runtime_id": runtime.id, "resource_name": runtime.resource_name},
             )
+            try:
+                with Session(get_engine()) as sample_session:
+                    await sample_compute_units(
+                        sample_session,
+                        mode=mode,
+                        publish_event=True,
+                        already_settled_cu=settled_cu,
+                    )
+            except Exception as exc:
+                logger.warning("Post-404 compute units sample failed (runtime=%s): %s", runtime.id, exc)
             return runtime
         raise
 

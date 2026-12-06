@@ -68,6 +68,19 @@ const RULE_TYPE_LABELS: Record<AlertRule["rule_type"], string> = {
   RUNTIME_LOST: "运行时失联 / 404 回收",
   JOB_FAILED: "部署任务异常退出",
   HEALTH_FAILED: "服务健康检查失败",
+  CCU_BALANCE_LOW: "计算点数余额低于阈值 (CU)",
+  CCU_BURN_RATE_HIGH: "计算点数消耗速率超阈值 (CU/h)",
+  CCU_DAILY_USAGE_HIGH: "24h 计算点数累计用量超阈值 (CU)",
+};
+
+const RULE_TYPE_DEFAULTS: Record<AlertRule["rule_type"], { threshold: string; unit: string }> = {
+  GPU_MEM_HIGH: { threshold: "90", unit: "%" },
+  RUNTIME_LOST: { threshold: "1", unit: "次" },
+  JOB_FAILED: { threshold: "1", unit: "次" },
+  HEALTH_FAILED: { threshold: "1", unit: "次" },
+  CCU_BALANCE_LOW: { threshold: "20", unit: "CU" },
+  CCU_BURN_RATE_HIGH: { threshold: "15", unit: "CU/h" },
+  CCU_DAILY_USAGE_HIGH: { threshold: "50", unit: "CU" },
 };
 
 function parseTab(raw: string | null): SettingsTab {
@@ -81,7 +94,7 @@ function SettingsContent() {
   const activeTab = parseTab(searchParams.get("tab"));
 
   const { user, hasRole } = useAuth();
-  const { setSystemStatus } = useConsoleEvents();
+  const { setSystemStatus, refreshSystemStatus } = useConsoleEvents();
   const isAdmin = hasRole("admin");
 
   const [status, setStatus] = useState<SystemStatus | null>(null);
@@ -148,6 +161,7 @@ function SettingsContent() {
       const st = await api.switchMode(pendingMode);
       setStatus(st);
       setSystemStatus(st);
+      void refreshSystemStatus();
       toast.success(`已切换至 ${pendingMode.toUpperCase()} 模式`);
       setPendingMode(null);
     } catch (e) {
@@ -205,7 +219,10 @@ function SettingsContent() {
       await api.createAlertRule({
         name: ruleName.trim(),
         rule_type: ruleType,
-        threshold: Number(threshold) || 90,
+        threshold:
+          threshold.trim() !== "" && Number.isFinite(Number(threshold))
+            ? Number(threshold)
+            : Number(RULE_TYPE_DEFAULTS[ruleType].threshold),
         webhook_url: webhookUrl.trim(),
         enabled: true,
       });
@@ -458,7 +475,7 @@ function SettingsContent() {
                           </Badge>
                         </div>
                         <div className="truncate font-mono text-[11px] tabular-nums text-muted-foreground">
-                          阈值 {r.threshold}
+                          阈值 {r.threshold} {RULE_TYPE_DEFAULTS[r.rule_type]?.unit ?? ""}
                           {r.webhook_url ? ` · Webhook: ${r.webhook_url}` : " · 仅面板内记录"}
                         </div>
                       </div>
@@ -690,7 +707,11 @@ function SettingsContent() {
                 <Label htmlFor="rule-type">规则类型</Label>
                 <Select
                   value={ruleType}
-                  onValueChange={(v) => setRuleType(v as AlertRule["rule_type"])}
+                  onValueChange={(v) => {
+                    const next = v as AlertRule["rule_type"];
+                    setRuleType(next);
+                    setThreshold(RULE_TYPE_DEFAULTS[next].threshold);
+                  }}
                 >
                   <SelectTrigger id="rule-type">
                     <SelectValue />
@@ -708,10 +729,14 @@ function SettingsContent() {
               </div>
 
               <div className="space-y-1.5">
-                <Label htmlFor="rule-threshold">阈值</Label>
+                <Label htmlFor="rule-threshold">
+                  阈值 ({RULE_TYPE_DEFAULTS[ruleType].unit})
+                </Label>
                 <Input
                   id="rule-threshold"
                   type="number"
+                  step="any"
+                  min="0"
                   value={threshold}
                   onChange={(e) => setThreshold(e.target.value)}
                   className="font-mono tabular-nums"

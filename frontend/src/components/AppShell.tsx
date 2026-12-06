@@ -14,6 +14,7 @@ import {
   Activity,
   ChevronRight,
   ChevronsUpDown,
+  Coins,
   Cpu,
   FolderOpen,
   KeyRound,
@@ -29,7 +30,7 @@ import {
   Wifi,
   WifiOff,
 } from "lucide-react";
-import { api, formatTier, sseUrl } from "@/lib/api";
+import { api, formatComputeUnits, formatTier, sseUrl } from "@/lib/api";
 import type { SystemStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/components/AuthProvider";
@@ -55,6 +56,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 
 const GLOBAL_SSE_EVENTS = [
   "metric_sampled",
+  "compute_units_updated",
   "deployment_updated",
   "runtime_updated",
   "runtime_deleted",
@@ -101,6 +103,7 @@ interface NavGroup {
 function getBreadcrumbs(pathname: string): { label: string; href?: string }[] {
   if (pathname === "/") return [{ label: "总览监控" }];
   if (pathname.startsWith("/runtimes")) return [{ label: "算力池" }];
+  if (pathname.startsWith("/usage")) return [{ label: "计算点数" }];
   if (pathname === "/projects") return [{ label: "项目部署" }];
   if (pathname.startsWith("/projects/")) {
     return [{ label: "项目部署", href: "/projects" }, { label: "项目控制室" }];
@@ -125,14 +128,34 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const { user, hasRole, logout } = useAuth();
   const [status, setStatus] = useState<SystemStatus | null>(null);
+  const [ccuSnap, setCcuSnap] = useState<{
+    balance: number | null;
+    rate: number;
+  } | null>(null);
   const [sseConnected, setSseConnected] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const listenersRef = useRef<Map<string, Set<EventListenerFn>>>(new Map());
+  const modeRef = useRef<string | null>(null);
+
+  const updateSystemStatus = useCallback((st: SystemStatus) => {
+    modeRef.current = st.mode;
+    setStatus(st);
+  }, []);
 
   const refreshSystemStatus = useCallback(async () => {
     try {
-      const st = await api.getAuthStatus();
+      const [st, summary] = await Promise.all([
+        api.getAuthStatus(),
+        api.getDashboardSummary().catch(() => null),
+      ]);
+      modeRef.current = st.mode;
       setStatus(st);
+      if (summary) {
+        setCcuSnap({
+          balance: summary.compute_units_balance,
+          rate: summary.compute_units_rate_hourly,
+        });
+      }
     } catch {
       // Backend may still be booting
     }
@@ -164,6 +187,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       items: [
         { href: "/", label: "总览监控", icon: LayoutDashboard, show: true },
         { href: "/runtimes", label: "算力池", icon: Cpu, show: true },
+        { href: "/usage", label: "计算点数", icon: Coins, show: true },
         { href: "/projects", label: "项目部署", icon: Rocket, show: true },
         { href: "/recipes", label: "一键配方", icon: Sparkles, show: true },
       ],
@@ -192,10 +216,26 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     api
       .getAuthStatus()
       .then((st) => {
-        if (active) setStatus(st);
+        if (active) {
+          modeRef.current = st.mode;
+          setStatus(st);
+        }
       })
       .catch(() => {
         // Backend may still be booting
+      });
+    api
+      .getDashboardSummary()
+      .then((sum) => {
+        if (active) {
+          setCcuSnap({
+            balance: sum.compute_units_balance,
+            rate: sum.compute_units_rate_hourly,
+          });
+        }
+      })
+      .catch(() => {
+        // Ignore initial fetch errors
       });
 
     const es = new EventSource(sseUrl("/api/v1/events/stream"), { withCredentials: true });
@@ -213,6 +253,25 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           payload = JSON.parse((ev as MessageEvent).data);
         } catch {
           payload = (ev as MessageEvent).data;
+        }
+        if (
+          eventType === "compute_units_updated" &&
+          active &&
+          payload &&
+          typeof payload === "object"
+        ) {
+          const data = (payload as { data?: Record<string, unknown> }).data;
+          if (data && typeof data === "object") {
+            const evMode = typeof data.mode === "string" ? data.mode : null;
+            if (!evMode || !modeRef.current || evMode === modeRef.current) {
+              const bal = typeof data.balance === "number" ? data.balance : null;
+              const rate =
+                typeof data.consumption_rate_hourly === "number"
+                  ? data.consumption_rate_hourly
+                  : 0;
+              setCcuSnap({ balance: bal, rate });
+            }
+          }
         }
         const subs = listenersRef.current.get(eventType);
         if (subs) {
@@ -306,6 +365,38 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
         </Link>
 
+        <Link
+          href="/usage"
+          onClick={onNavigate}
+          className="block rounded-md border border-sidebar-border bg-background/60 p-2.5 transition-colors duration-150 hover:bg-sidebar-accent"
+        >
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+              <Coins className="size-3.5" />
+              计算点数
+            </span>
+            <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+              {ccuSnap ? `${ccuSnap.rate.toFixed(2)}/h` : "—"}
+            </span>
+          </div>
+          <div
+            className={cn(
+              "mt-1 truncate font-mono text-xs font-medium tabular-nums",
+              ccuSnap?.balance !== null &&
+                ccuSnap?.balance !== undefined &&
+                ccuSnap.balance <= 20
+                ? "text-amber-300"
+                : "text-foreground"
+            )}
+          >
+            {!ccuSnap
+              ? "读取用量中…"
+              : ccuSnap.balance !== null
+              ? `${formatComputeUnits(ccuSnap.balance, 2)} CU 剩余`
+              : "未校准余额"}
+          </div>
+        </Link>
+
         {user && (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -380,7 +471,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       value={{
         systemStatus: status,
         sseConnected,
-        setSystemStatus: setStatus,
+        setSystemStatus: updateSystemStatus,
         refreshSystemStatus,
         subscribeEvents,
       }}

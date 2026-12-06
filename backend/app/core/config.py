@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     google_client_secret: str = ""
     google_redirect_uri: str = "http://localhost:8000/api/v1/auth/google/callback"
     colab_api_base_url: str = "https://colaboratory.googleapis.com"
+    colab_ccu_info_url: str = "https://colab.research.google.com/tun/m/ccu-info"
     google_oauth_authorize_url: str = "https://accounts.google.com/o/oauth2/v2/auth"
     google_oauth_token_url: str = "https://oauth2.googleapis.com/token"
     google_oauth_userinfo_url: str = "https://www.googleapis.com/oauth2/v2/userinfo"
@@ -60,6 +61,11 @@ class Settings(BaseSettings):
     monitor_interval_seconds: int = 10
     token_refresh_lead_seconds: int = 600
     metric_retention_days: int = 7
+
+    # Compute units usage monitoring
+    compute_unit_poll_interval_seconds: int = 60
+    compute_unit_retention_days: int = 30
+    compute_unit_price_usd: float = 0.10
 
     # Recipe catalog upstream sync (Isi-dev/Google-Colab_Notebooks)
     recipe_auto_sync_enabled: bool = False

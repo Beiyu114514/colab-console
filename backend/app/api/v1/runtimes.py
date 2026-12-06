@@ -10,9 +10,10 @@ from app.core.security import require_operator, require_viewer
 from app.models.entities import MetricSample, RuntimeRecord, User, utcnow
 from app.models.schemas import KernelOut, LatestMetricOut, RuntimeCreateIn, RuntimeOut, RuntimeSpecOut
 from app.providers.base import ColabAPIError
-from app.providers.mock_colab import lookup_spec_meta
+from app.providers.mock_colab import lookup_spec_cu_rate, lookup_spec_meta
 from app.providers.registry import registry
 from app.services.auth_service import get_valid_access_token
+from app.services.compute_units import get_or_create_compute_unit_config, parse_custom_rates
 from app.services.monitor import build_runtime_connection, sample_runtime
 from app.services.runtime_service import (
     create_runtime_and_wait,
@@ -40,6 +41,8 @@ async def list_specs(
     control = registry.get_control(mode)
     access_token = await get_valid_access_token(session, mode)
     raw_specs = await control.list_runtime_specs(access_token)
+    cfg = get_or_create_compute_unit_config(session, mode)
+    custom_rates = parse_custom_rates(cfg.custom_rates_json)
     out: list[RuntimeSpecOut] = []
     for item in raw_specs:
         key = item.get("key") or {}
@@ -47,6 +50,7 @@ async def list_specs(
         accel = key.get("accelerator", "")
         shape = key.get("shape", "SHAPE_STANDARD")
         meta = lookup_spec_meta(variant, accel, shape)
+        cu_rate = lookup_spec_cu_rate(variant, accel, shape, custom_rates)
         out.append(
             RuntimeSpecOut(
                 variant=variant,
@@ -55,6 +59,7 @@ async def list_specs(
                 eligible=bool(item.get("eligible", False)),
                 vram_gb=meta.get("vram_gb"),
                 ram_gb=meta.get("ram_gb"),
+                estimated_cu_per_hour=round(cu_rate, 2),
                 label=meta.get("label", f"{variant} {accel}"),
             )
         )

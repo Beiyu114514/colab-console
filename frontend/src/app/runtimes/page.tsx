@@ -6,6 +6,7 @@ import {
   AlertCircle,
   ChevronDown,
   ChevronUp,
+  Coins,
   Cpu,
   FolderOpen,
   KeyRound,
@@ -363,6 +364,10 @@ export default function RuntimesPage() {
                         <CardDescription className="truncate font-mono text-[11px]">
                           {rt.resource_name} · {rt.accelerator || "CPU"} ·{" "}
                           {rt.shape.replace("SHAPE_", "")}
+                          {rt.status === "READY" && rt.estimated_cu_per_hour > 0
+                            ? ` · ~${rt.estimated_cu_per_hour.toFixed(2)} CU/h`
+                            : ""}
+                          {rt.consumed_cu > 0 ? ` · 累计 ${rt.consumed_cu.toFixed(2)} CU` : ""}
                         </CardDescription>
                       </div>
 
@@ -647,9 +652,15 @@ export default function RuntimesPage() {
                             </div>
                           </div>
                         </div>
-                        <Badge variant={sp.eligible ? "success" : "secondary"}>
-                          {sp.eligible ? "可用" : "需升级订阅"}
-                        </Badge>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span className="inline-flex items-center gap-1 font-mono text-[11px] tabular-nums text-muted-foreground">
+                            <Coins className="size-3" />~
+                            {sp.estimated_cu_per_hour.toFixed(2)} CU/h
+                          </span>
+                          <Badge variant={sp.eligible ? "success" : "secondary"}>
+                            {sp.eligible ? "可用" : "需升级订阅"}
+                          </Badge>
+                        </div>
                       </Label>
                     );
                   })}

@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timezone
+import logging
 import re
 from typing import Optional
 import uuid
@@ -16,8 +17,17 @@ from app.providers.base import ColabAPIError
 from app.providers.registry import registry
 from app.services.alert_service import trigger_alert
 from app.services.auth_service import ensure_mock_account, get_valid_access_token
+from app.services.compute_units import (
+    ensure_runtime_usage_ledger,
+    get_runtime_usage_map,
+    sample_compute_units,
+    seed_mock_compute_units_if_empty,
+    settle_runtime_usage_with_delta,
+)
 from app.services.monitor import sample_runtime
 from app.services.token_refresher import compute_ttl_seconds, mark_runtime_deployments_lost, parse_iso_dt
+
+logger = logging.getLogger(__name__)
 
 
 _RUNTIME_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$")
@@ -66,6 +76,8 @@ def _build_runtime_out(
     rt: RuntimeRecord,
     latest: Optional[MetricSample],
     active_deployments: int,
+    estimated_cu_per_hour: float = 0.0,
+    consumed_cu: float = 0.0,
 ) -> RuntimeOut:
     return RuntimeOut(
         id=rt.id,
@@ -84,6 +96,8 @@ def _build_runtime_out(
         created_at=rt.created_at,
         latest_metric=_metric_to_out(latest),
         active_deployments=active_deployments,
+        estimated_cu_per_hour=estimated_cu_per_hour,
+        consumed_cu=consumed_cu,
     )
 
 
@@ -99,7 +113,14 @@ def runtime_to_out(session: Session, rt: RuntimeRecord) -> RuntimeOut:
             Deployment.status.in_(["PENDING", "SYNCING", "BUILDING", "RUNNING"]),  # type: ignore[attr-defined]
         )
     ).one()
-    return _build_runtime_out(rt, latest, int(active_count or 0))
+    cu_rate, consumed_cu = get_runtime_usage_map(session, [rt]).get(rt.id, (0.0, 0.0))
+    return _build_runtime_out(
+        rt,
+        latest,
+        int(active_count or 0),
+        estimated_cu_per_hour=cu_rate,
+        consumed_cu=consumed_cu,
+    )
 
 
 def runtimes_to_out(session: Session, runtimes: list[RuntimeRecord]) -> list[RuntimeOut]:
@@ -131,9 +152,16 @@ def runtimes_to_out(session: Session, runtimes: list[RuntimeRecord]) -> list[Run
         .group_by(Deployment.runtime_id)
     ).all()
     dep_counts = {str(rid): int(cnt) for rid, cnt in dep_counts_rows}
+    usage_map = get_runtime_usage_map(session, runtimes)
 
     return [
-        _build_runtime_out(rt, latest_by_rt.get(rt.id), dep_counts.get(rt.id, 0))
+        _build_runtime_out(
+            rt,
+            latest_by_rt.get(rt.id),
+            dep_counts.get(rt.id, 0),
+            estimated_cu_per_hour=usage_map.get(rt.id, (0.0, 0.0))[0],
+            consumed_cu=usage_map.get(rt.id, (0.0, 0.0))[1],
+        )
         for rt in runtimes
     ]
 
@@ -218,7 +246,14 @@ async def sync_runtimes_from_provider(session: Session) -> list[RuntimeRecord]:
                 lost_runtimes.append(rt)
 
     session.commit()
+    total_settled_cu = 0.0
     for rt in lost_runtimes:
+        try:
+            _, settled_cu = settle_runtime_usage_with_delta(session, rt, final_status="UNREACHABLE")
+            total_settled_cu += settled_cu
+        except Exception as exc:
+            logger.warning("Failed to settle usage for lost runtime %s: %s", rt.id, exc)
+            session.rollback()
         await mark_runtime_deployments_lost(session, rt)
         await trigger_alert(
             session,
@@ -228,19 +263,39 @@ async def sync_runtimes_from_provider(session: Session) -> list[RuntimeRecord]:
             detail=rt.last_error,
             runtime_id=rt.id,
         )
-    return list(
+    if lost_runtimes:
+        try:
+            with Session(get_engine()) as sample_session:
+                await sample_compute_units(
+                    sample_session,
+                    mode=mode,
+                    publish_event=True,
+                    already_settled_cu=total_settled_cu,
+                )
+        except Exception as exc:
+            logger.warning("Post-sync compute units sample failed (mode=%s): %s", mode, exc)
+    all_rows = list(
         session.exec(
             select(RuntimeRecord)
             .where(RuntimeRecord.provider_mode == mode, RuntimeRecord.status != "DELETED")
             .order_by(RuntimeRecord.created_at.desc())
         ).all()
     )
+    for rt in all_rows:
+        if rt.status == "READY":
+            try:
+                ensure_runtime_usage_ledger(session, rt)
+            except Exception as exc:
+                logger.warning("Failed to ensure usage ledger for runtime %s: %s", rt.id, exc)
+                session.rollback()
+    return all_rows
 
 
 async def create_runtime_and_wait(
     session: Session,
     req: RuntimeCreateIn,
     wait_ready: bool = True,
+    sample_ccu: bool = True,
 ) -> RuntimeRecord:
     mode = registry.mode
     control = registry.get_control(mode)
@@ -294,16 +349,21 @@ async def create_runtime_and_wait(
     )
 
     if wait_ready:
-        rt = await _finalize_runtime_operation(rt.id, op_name, mode)
+        rt = await _finalize_runtime_operation(rt.id, op_name, mode, sample_ccu=sample_ccu)
     else:
         spawn_background_task(
-            _finalize_runtime_operation(rt.id, op_name, mode),
+            _finalize_runtime_operation(rt.id, op_name, mode, sample_ccu=sample_ccu),
             name=f"finalize-runtime-{rt.id}",
         )
     return rt
 
 
-async def _finalize_runtime_operation(runtime_id: str, op_name: str, mode: str) -> RuntimeRecord:
+async def _finalize_runtime_operation(
+    runtime_id: str,
+    op_name: str,
+    mode: str,
+    sample_ccu: bool = True,
+) -> RuntimeRecord:
     control = registry.get_control(mode)
     vault = get_vault()
 
@@ -376,6 +436,15 @@ async def _finalize_runtime_operation(runtime_id: str, op_name: str, mode: str) 
                 session.expunge(rt)
                 return rt
 
+            # Settle existing READY runtimes BEFORE flipping this runtime to READY so its
+            # new burn rate is never retroactively averaged over the previous interval.
+            if sample_ccu:
+                try:
+                    with Session(get_engine()) as pre_session:
+                        await sample_compute_units(pre_session, mode=mode, publish_event=False)
+                except Exception as exc:
+                    logger.warning("Pre-ready compute units sample failed (mode=%s): %s", mode, exc)
+
             rt.enc_proxy_url = vault.encrypt_str(proxy_url)
             rt.enc_proxy_token = vault.encrypt_str(proxy_token)
             rt.token_expire_at = parse_iso_dt(conn.get("expireTime"))
@@ -391,11 +460,22 @@ async def _finalize_runtime_operation(runtime_id: str, op_name: str, mode: str) 
                 "runtime_updated",
                 {"runtime_id": rt.id, "status": rt.status, "resource_name": rt.resource_name},
             )
-            # Immediate initial telemetry sample
+            # Immediate initial telemetry & compute unit accounting
+            try:
+                ensure_runtime_usage_ledger(session, rt, start_from_now=True)
+            except Exception as exc:
+                logger.warning("Failed to initialize usage ledger for runtime %s: %s", rt.id, exc)
+                session.rollback()
             try:
                 await sample_runtime(session, rt)
             except Exception:
                 pass
+            if sample_ccu:
+                try:
+                    with Session(get_engine()) as post_session:
+                        await sample_compute_units(post_session, mode=mode, publish_event=True)
+                except Exception as exc:
+                    logger.warning("Post-ready compute units sample failed (mode=%s): %s", mode, exc)
             session.refresh(rt)
             session.expunge(rt)
             return rt
@@ -437,6 +517,17 @@ async def delete_runtime_record(session: Session, runtime_id: str) -> None:
                 dep.finished_at = dep.finished_at or utcnow()
                 dep.updated_at = utcnow()
                 session.add(dep)
+        session.commit()
+
+    # Settle current active runtime pool BEFORE deleting remote / changing status so
+    # this runtime's final interval is accurately attributed to itself and never double-charged
+    # onto surviving runtimes.
+    if rt.status == "READY":
+        try:
+            with Session(get_engine()) as pre_session:
+                await sample_compute_units(pre_session, mode=rt.provider_mode, publish_event=False)
+        except Exception as exc:
+            logger.warning("Pre-delete compute units sample failed (runtime=%s): %s", rt.id, exc)
 
     control = registry.get_control(rt.provider_mode)
     try:
@@ -450,7 +541,24 @@ async def delete_runtime_record(session: Session, runtime_id: str) -> None:
     session.add(rt)
     session.commit()
 
+    settled_cu = 0.0
+    try:
+        _, settled_cu = settle_runtime_usage_with_delta(session, rt, final_status="DELETED")
+    except Exception as exc:
+        logger.warning("Failed to finalize usage ledger for deleted runtime %s: %s", rt.id, exc)
+        session.rollback()
+
     await event_bus.publish_global("runtime_deleted", {"runtime_id": rt.id})
+    try:
+        with Session(get_engine()) as post_session:
+            await sample_compute_units(
+                post_session,
+                mode=rt.provider_mode,
+                publish_event=True,
+                already_settled_cu=settled_cu,
+            )
+    except Exception as exc:
+        logger.warning("Post-delete compute units sample failed (runtime=%s): %s", rt.id, exc)
 
 
 async def seed_demo_data_if_empty() -> None:
@@ -484,6 +592,14 @@ async def seed_demo_data_if_empty() -> None:
                     name="训练/部署任务异常退出告警",
                     rule_type="JOB_FAILED",
                     threshold=1.0,
+                    enabled=True,
+                )
+            )
+            session.add(
+                AlertRule(
+                    name="计算点数余额低水位预警 (≤ 20 CU)",
+                    rule_type="CCU_BALANCE_LOW",
+                    threshold=20.0,
                     enabled=True,
                 )
             )
@@ -584,6 +700,9 @@ async def seed_demo_data_if_empty() -> None:
                     shape="SHAPE_STANDARD",
                 ),
                 wait_ready=True,
+                sample_ccu=False,
             )
         else:
             await sync_runtimes_from_provider(session)
+
+        seed_mock_compute_units_if_empty(session)

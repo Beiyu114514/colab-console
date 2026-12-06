@@ -1,6 +1,10 @@
 import type {
   AlertEvent,
   AlertRule,
+  ComputeUnitConfig,
+  ComputeUnitConfigUpdate,
+  ComputeUnitsHistory,
+  ComputeUnitsOverview,
   ConsoleAuthStatus,
   ConsoleUser,
   DashboardSummary,
@@ -257,6 +261,22 @@ export const api = {
 
   // Dashboard & alerts
   getDashboardSummary: () => request<DashboardSummary>("/api/v1/dashboard/summary"),
+  // Compute units usage monitoring
+  getComputeUnitsOverview: () => request<ComputeUnitsOverview>("/api/v1/compute-units/overview"),
+  getComputeUnitsHistory: (hours = 24, limit = 360) => {
+    const tzOffsetMinutes = -new Date().getTimezoneOffset();
+    return request<ComputeUnitsHistory>(
+      `/api/v1/compute-units/history?hours=${hours}&limit=${limit}&tz_offset_minutes=${tzOffsetMinutes}`
+    );
+  },
+  sampleComputeUnits: () =>
+    request<ComputeUnitsOverview>("/api/v1/compute-units/sample", { method: "POST" }),
+  getComputeUnitsConfig: () => request<ComputeUnitConfig>("/api/v1/compute-units/config"),
+  updateComputeUnitsConfig: (body: ComputeUnitConfigUpdate) =>
+    request<ComputeUnitConfig>("/api/v1/compute-units/config", {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
   listAlertRules: () => request<AlertRule[]>("/api/v1/alerts/rules"),
   createAlertRule: (body: {
     name: string;
@@ -463,4 +483,44 @@ export function formatTier(tier: string): string {
   if (tier.includes("PRO_PLUS")) return "Colab Pro+";
   if (tier.includes("PRO")) return "Colab Pro";
   return "Colab Free";
+}
+
+export function formatComputeUnits(value: number | null | undefined, digits = 2): string {
+  if (value === null || value === undefined || Number.isNaN(value)) return "—";
+  return value.toFixed(digits);
+}
+
+export function formatDurationHours(hours: number | null | undefined): string {
+  if (hours === null || hours === undefined || !Number.isFinite(hours)) return "—";
+  if (hours <= 0) return "0 小时";
+  if (hours < 1) {
+    return `${Math.max(1, Math.round(hours * 60))} 分钟`;
+  }
+  if (hours < 48) {
+    return `${hours.toFixed(1)} 小时`;
+  }
+  const days = hours / 24;
+  return `${hours.toFixed(1)} 小时 (≈ ${days.toFixed(1)} 天)`;
+}
+
+export function formatActiveSeconds(seconds: number | null | undefined): string {
+  if (!seconds || seconds <= 0) return "0m";
+  const totalMin = Math.floor(seconds / 60);
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  if (h <= 0) return `${Math.max(1, m)}m`;
+  return `${h}h ${m}m`;
+}
+
+export function formatCcuSource(source: string): {
+  label: string;
+  variant: "success" | "warning" | "info" | "secondary";
+} {
+  if (source === "live_api") {
+    return { label: "Colab 实时 API", variant: "success" };
+  }
+  if (source === "mock") {
+    return { label: "Sandbox 模拟", variant: "warning" };
+  }
+  return { label: "本地速率估算", variant: "info" };
 }
