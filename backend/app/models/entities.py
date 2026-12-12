@@ -284,3 +284,11 @@ class ComputeUnitConfig(SQLModel, table=True):
     unit_price_usd: float = Field(default=0.10)
     custom_rates_json: str = Field(default="{}")
     updated_at: datetime = Field(default_factory=utcnow, sa_type=UTCDateTime)
+
+
+class AppSetting(SQLModel, table=True):
+    __tablename__ = "app_settings"
+
+    key: str = Field(primary_key=True)
+    value: str = Field(default="")
+    updated_at: datetime = Field(default_factory=utcnow, sa_type=UTCDateTime)

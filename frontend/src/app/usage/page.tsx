@@ -160,6 +160,7 @@ export default function ComputeUnitsPage() {
         "runtime_updated",
         "runtime_deleted",
         "runtime_lost",
+        "runtime_reset",
       ],
       scheduleReload
     );

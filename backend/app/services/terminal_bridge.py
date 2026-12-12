@@ -9,14 +9,53 @@ import struct
 import termios
 
 from fastapi import WebSocket, WebSocketDisconnect
+from sqlmodel import Session
 import websockets
 
 from app.core.config import get_settings
+from app.core.db import get_engine
 from app.models.entities import RuntimeRecord
-from app.providers.base import RuntimeConnection
+from app.providers.base import ColabAPIError, RuntimeConnection
 from app.providers.mock_jupyter import build_mock_subprocess_env
 from app.providers.registry import registry
 from app.services.monitor import build_runtime_connection
+from app.services.token_refresher import refresh_single_runtime_token
+
+
+def _ws_exc_status_code(exc: Exception) -> int | None:
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        code = getattr(resp, "status_code", None)
+        if isinstance(code, int):
+            return code
+    code = getattr(exc, "status_code", None)
+    return code if isinstance(code, int) else None
+
+
+def _load_latest_conn(runtime_id: str, fallback: RuntimeConnection) -> RuntimeConnection:
+    with Session(get_engine()) as session:
+        rt = session.get(RuntimeRecord, runtime_id)
+        if rt is not None and rt.status == "READY":
+            return build_runtime_connection(rt)
+    return fallback
+
+
+async def _refresh_live_conn(runtime_id: str, failed_token: str) -> RuntimeConnection | None:
+    with Session(get_engine()) as session:
+        rt = session.get(RuntimeRecord, runtime_id)
+        if rt is None or rt.status != "READY":
+            return None
+        control = registry.get_control(rt.provider_mode)
+        refreshed = await refresh_single_runtime_token(
+            session,
+            rt,
+            control,
+            rt.provider_mode,
+            failed_proxy_token=failed_token,
+        )
+        if refreshed.status != "READY":
+            return None
+        return build_runtime_connection(refreshed)
 
 
 def _to_ws_url(http_url: str) -> str:
@@ -46,6 +85,15 @@ async def bridge_terminal_websocket(websocket: WebSocket, runtime: RuntimeRecord
         await _bridge_live_colab_tty(websocket, conn)
         return
     except Exception as exc:
+        if _ws_exc_status_code(exc) in (401, 403, 404):
+            try:
+                refreshed_conn = await _refresh_live_conn(runtime.id, conn.proxy_token)
+                if refreshed_conn is not None and refreshed_conn.proxy_token != conn.proxy_token:
+                    conn = refreshed_conn
+                    await _bridge_live_colab_tty(websocket, conn)
+                    return
+            except Exception as retry_exc:
+                exc = retry_exc
         await websocket.send_json(
             {
                 "type": "output",
@@ -55,7 +103,7 @@ async def bridge_terminal_websocket(websocket: WebSocket, runtime: RuntimeRecord
                 ),
             }
         )
-        await _bridge_jupyter_kernel_shell(websocket, conn)
+        await _bridge_jupyter_kernel_shell(websocket, runtime.id, conn)
 
 
 async def _bridge_mock_pty(
@@ -219,10 +267,25 @@ async def _bridge_live_colab_tty(websocket: WebSocket, conn: RuntimeConnection) 
             task.cancel()
 
 
-async def _bridge_jupyter_kernel_shell(websocket: WebSocket, conn: RuntimeConnection) -> None:
+async def _bridge_jupyter_kernel_shell(
+    websocket: WebSocket,
+    runtime_id: str,
+    conn: RuntimeConnection,
+) -> None:
     """Line-buffered shell fallback executing commands via standard Jupyter Kernel execute_python."""
     jupyter = registry.get_jupyter("live")
-    kernel = await jupyter.create_kernel(conn)
+    conn = _load_latest_conn(runtime_id, conn)
+    try:
+        kernel = await jupyter.create_kernel(conn)
+    except ColabAPIError as exc:
+        if exc.status_code in (401, 403, 404):
+            refreshed = await _refresh_live_conn(runtime_id, conn.proxy_token)
+            if refreshed is None:
+                raise
+            conn = refreshed
+            kernel = await jupyter.create_kernel(conn)
+        else:
+            raise
     kernel_id = kernel["id"]
     buf = ""
     await websocket.send_json({"type": "output", "data": "colab-kernel$ "})
@@ -239,13 +302,36 @@ async def _bridge_jupyter_kernel_shell(websocket: WebSocket, conn: RuntimeConnec
                     buf = ""
                     await websocket.send_json({"type": "output", "data": "\r\n"})
                     if cmd:
+                        # Reload the latest rotated proxy token from DB before running each command
+                        conn = _load_latest_conn(runtime_id, conn)
                         py_code = (
                             "import subprocess, sys\n"
                             f"r = subprocess.run({cmd!r}, shell=True, cwd='/content', capture_output=True, text=True)\n"
                             "sys.stdout.write(r.stdout)\n"
                             "sys.stderr.write(r.stderr)\n"
                         )
-                        res = await jupyter.execute_python(conn, py_code, kernel_id=kernel_id, timeout_seconds=120.0)
+                        try:
+                            res = await jupyter.execute_python(
+                                conn, py_code, kernel_id=kernel_id, timeout_seconds=120.0
+                            )
+                        except ColabAPIError as exc:
+                            if exc.status_code in (401, 403, 404):
+                                refreshed = await _refresh_live_conn(runtime_id, conn.proxy_token)
+                                if refreshed is not None:
+                                    conn = refreshed
+                                # Recreate shell kernel if the previous one died/was cleared
+                                try:
+                                    res = await jupyter.execute_python(
+                                        conn, py_code, kernel_id=kernel_id, timeout_seconds=120.0
+                                    )
+                                except ColabAPIError:
+                                    new_k = await jupyter.create_kernel(conn)
+                                    kernel_id = new_k["id"]
+                                    res = await jupyter.execute_python(
+                                        conn, py_code, kernel_id=kernel_id, timeout_seconds=120.0
+                                    )
+                            else:
+                                raise
                         out = (res.stdout + res.stderr).replace("\n", "\r\n")
                         if out:
                             await websocket.send_json({"type": "output", "data": out})
@@ -261,6 +347,7 @@ async def _bridge_jupyter_kernel_shell(websocket: WebSocket, conn: RuntimeConnec
         pass
     finally:
         try:
-            await jupyter.delete_kernel(conn, kernel_id)
+            latest_conn = _load_latest_conn(runtime_id, conn)
+            await jupyter.delete_kernel(latest_conn, kernel_id)
         except Exception:
             pass

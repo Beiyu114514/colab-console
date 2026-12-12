@@ -15,6 +15,7 @@ from app.services.auth_service import (
     complete_google_oauth_callback,
     create_oauth_login_url,
     get_active_account,
+    persist_provider_mode,
     validate_oauth_state,
 )
 from app.services.compute_units import sample_compute_units
@@ -51,6 +52,7 @@ async def switch_mode(
     session: Session = Depends(get_session),
 ) -> SystemStatusOut:
     registry.set_mode(body.mode)
+    persist_provider_mode(session, body.mode)
     if body.mode == "mock":
         await seed_demo_data_if_empty()
     return get_auth_status(_admin, session)
@@ -80,6 +82,7 @@ async def google_callback(
     # Complete OAuth exchange before switching global mode to live
     await complete_google_oauth_callback(session, code, registry.live_control)
     registry.set_mode("live")
+    persist_provider_mode(session, "live")
     try:
         await sync_runtimes_from_provider(session)
     except Exception:

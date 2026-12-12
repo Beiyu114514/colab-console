@@ -24,7 +24,7 @@ from app.services.compute_units import (
     seed_mock_compute_units_if_empty,
     settle_runtime_usage_with_delta,
 )
-from app.services.monitor import sample_runtime
+from app.services.monitor import clear_runtime_monitor_cache, sample_runtime
 from app.services.token_refresher import compute_ttl_seconds, mark_runtime_deployments_lost, parse_iso_dt
 
 logger = logging.getLogger(__name__)
@@ -217,7 +217,16 @@ async def sync_runtimes_from_provider(session: Session) -> list[RuntimeRecord]:
                 status="READY",
             )
         if conn.get("url"):
-            rt.enc_proxy_url = vault.encrypt_str(conn["url"])
+            new_url = str(conn["url"]).strip()
+            old_url = ""
+            if rt.enc_proxy_url:
+                try:
+                    old_url = vault.decrypt_str(rt.enc_proxy_url)
+                except Exception:
+                    old_url = ""
+            if old_url and new_url and old_url.rstrip("/") != new_url.rstrip("/"):
+                rt.monitor_session_id = ""
+            rt.enc_proxy_url = vault.encrypt_str(new_url)
         if conn.get("token"):
             rt.enc_proxy_token = vault.encrypt_str(conn["token"])
         exp = parse_iso_dt(conn.get("expireTime"))
@@ -240,10 +249,12 @@ async def sync_runtimes_from_provider(session: Session) -> list[RuntimeRecord]:
         for rt in local_ready:
             if rt.resource_name not in seen_names:
                 rt.status = "UNREACHABLE"
+                rt.monitor_session_id = ""
                 rt.last_error = "No longer returned by Colab list_runtimes"
                 rt.updated_at = utcnow()
                 session.add(rt)
                 lost_runtimes.append(rt)
+                clear_runtime_monitor_cache(rt.id)
 
     session.commit()
     total_settled_cu = 0.0
@@ -537,9 +548,11 @@ async def delete_runtime_record(session: Session, runtime_id: str) -> None:
         pass
 
     rt.status = "DELETED"
+    rt.monitor_session_id = ""
     rt.updated_at = utcnow()
     session.add(rt)
     session.commit()
+    clear_runtime_monitor_cache(rt.id)
 
     settled_cu = 0.0
     try:

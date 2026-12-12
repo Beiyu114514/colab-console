@@ -140,6 +140,7 @@ export default function DashboardPage() {
         "runtime_updated",
         "runtime_deleted",
         "runtime_lost",
+        "runtime_reset",
         "alert_triggered",
       ],
       scheduleReload

@@ -14,7 +14,7 @@ from app.providers.mock_colab import lookup_spec_cu_rate, lookup_spec_meta
 from app.providers.registry import registry
 from app.services.auth_service import get_valid_access_token
 from app.services.compute_units import get_or_create_compute_unit_config, parse_custom_rates
-from app.services.monitor import build_runtime_connection, sample_runtime
+from app.services.monitor import run_with_runtime_proxy_retry, sample_runtime
 from app.services.runtime_service import (
     create_runtime_and_wait,
     delete_runtime_record,
@@ -213,8 +213,7 @@ async def list_runtime_kernels(
     if not rt or rt.status != "READY":
         raise ColabAPIError("Runtime is not READY", status_code=400)
     jupyter = registry.get_jupyter(rt.provider_mode)
-    conn = build_runtime_connection(rt)
-    kernels = await jupyter.list_kernels(conn)
+    kernels = await run_with_runtime_proxy_retry(session, rt, lambda c: jupyter.list_kernels(c))
     return [
         KernelOut(
             id=str(k.get("id", "")),
@@ -238,8 +237,7 @@ async def kill_runtime_kernel(
     if not rt or rt.status != "READY":
         raise ColabAPIError("Runtime is not READY", status_code=400)
     jupyter = registry.get_jupyter(rt.provider_mode)
-    conn = build_runtime_connection(rt)
-    await jupyter.delete_kernel(conn, kernel_id)
+    await run_with_runtime_proxy_retry(session, rt, lambda c: jupyter.delete_kernel(c, kernel_id))
     return {"status": "killed", "kernel_id": kernel_id}
 
 
@@ -254,8 +252,11 @@ async def execute_on_runtime(
     if not rt or rt.status != "READY":
         raise ColabAPIError("Runtime is not READY", status_code=400)
     jupyter = registry.get_jupyter(rt.provider_mode)
-    conn = build_runtime_connection(rt)
-    res = await jupyter.execute_python(conn, body.code, timeout_seconds=body.timeout_seconds)
+    res = await run_with_runtime_proxy_retry(
+        session,
+        rt,
+        lambda c: jupyter.execute_python(c, body.code, timeout_seconds=body.timeout_seconds),
+    )
     return {
         "stdout": res.stdout,
         "stderr": res.stderr,

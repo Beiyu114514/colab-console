@@ -8,8 +8,37 @@ import uuid
 
 import httpx
 import websockets
+from websockets import exceptions as ws_exceptions
 
 from app.providers.base import ColabAPIError, ExecResult, JupyterProxyProvider, RuntimeConnection
+
+
+def _extract_jupyter_json_404_message(resp: httpx.Response) -> Optional[str]:
+    """Detects genuine Jupyter Server JSON 404s (e.g. missing file/kernel/session) vs Colab proxy 404s."""
+    ct = (resp.headers.get("content-type") or "").lower()
+    if "application/json" not in ct:
+        return None
+    try:
+        payload = resp.json()
+    except Exception:
+        return None
+    if isinstance(payload, dict):
+        msg = payload.get("message")
+        if isinstance(msg, str) and msg.strip():
+            return msg.strip()
+    return None
+
+
+def _ws_handshake_status(exc: Exception) -> Optional[int]:
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        code = getattr(resp, "status_code", None)
+        if isinstance(code, int):
+            return code
+    code = getattr(exc, "status_code", None)
+    if isinstance(code, int):
+        return code
+    return None
 
 
 def _sanitize_jupyter_path(path: str, *, allow_empty: bool = False) -> str:
@@ -117,7 +146,20 @@ class LiveJupyterProxyProvider(JupyterProxyProvider):
             params=params,
             timeout=timeout,
         )
+        if resp.status_code in (401, 403):
+            raise ColabAPIError(
+                f"Colab runtime proxy rejected token ({resp.status_code}): {resp.text[:300]}",
+                status_code=resp.status_code,
+                reason="PROXY_AUTH_EXPIRED",
+            )
         if resp.status_code == 404:
+            jmsg = _extract_jupyter_json_404_message(resp)
+            if jmsg is not None:
+                raise ColabAPIError(
+                    f"Jupyter resource not found (404): {jmsg}",
+                    status_code=404,
+                    reason="JUPYTER_NOT_FOUND",
+                )
             raise ColabAPIError(
                 "Colab runtime proxy returned 404 (expired proxy token or stopped runtime).",
                 status_code=404,
@@ -213,41 +255,62 @@ class LiveJupyterProxyProvider(JupyterProxyProvider):
         error_value = ""
 
         try:
-            async with websockets.connect(
-                ws_url,
-                additional_headers={"X-Colab-Runtime-Proxy-Token": conn.proxy_token},
-                open_timeout=20,
-                max_size=16 * 1024 * 1024,
-            ) as ws:
-                await ws.send(json.dumps(req_msg))
-                deadline = asyncio.get_running_loop().time() + timeout_seconds
-                while True:
-                    remaining = deadline - asyncio.get_running_loop().time()
-                    if remaining <= 0:
-                        raise TimeoutError("Timed out waiting for Jupyter execute_request completion")
-                    raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
-                    if isinstance(raw, bytes):
-                        continue
-                    msg = json.loads(raw)
-                    if msg.get("parent_header", {}).get("msg_id") != msg_id:
-                        continue
-                    mtype = msg.get("msg_type")
-                    content = msg.get("content", {})
-                    if mtype == "stream":
-                        if content.get("name") == "stderr":
-                            stderr_chunks.append(content.get("text", ""))
-                        else:
-                            stdout_chunks.append(content.get("text", ""))
-                    elif mtype == "execute_result":
-                        result_text = str(content.get("data", {}).get("text/plain", ""))
-                    elif mtype == "error":
-                        error_name = str(content.get("ename", "Error"))
-                        error_value = str(content.get("evalue", ""))
-                        tb = "\n".join(content.get("traceback", []))
-                        if tb:
-                            stderr_chunks.append(tb)
-                    elif mtype == "status" and content.get("execution_state") == "idle":
-                        break
+            try:
+                ws_ctx = websockets.connect(
+                    ws_url,
+                    additional_headers={"X-Colab-Runtime-Proxy-Token": conn.proxy_token},
+                    open_timeout=20,
+                    max_size=16 * 1024 * 1024,
+                )
+                async with ws_ctx as ws:
+                    await ws.send(json.dumps(req_msg))
+                    deadline = asyncio.get_running_loop().time() + timeout_seconds
+                    while True:
+                        remaining = deadline - asyncio.get_running_loop().time()
+                        if remaining <= 0:
+                            raise TimeoutError("Timed out waiting for Jupyter execute_request completion")
+                        raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+                        if isinstance(raw, bytes):
+                            continue
+                        msg = json.loads(raw)
+                        if msg.get("parent_header", {}).get("msg_id") != msg_id:
+                            continue
+                        mtype = msg.get("msg_type")
+                        content = msg.get("content", {})
+                        if mtype == "stream":
+                            if content.get("name") == "stderr":
+                                stderr_chunks.append(content.get("text", ""))
+                            else:
+                                stdout_chunks.append(content.get("text", ""))
+                        elif mtype == "execute_result":
+                            result_text = str(content.get("data", {}).get("text/plain", ""))
+                        elif mtype == "error":
+                            error_name = str(content.get("ename", "Error"))
+                            error_value = str(content.get("evalue", ""))
+                            tb = "\n".join(content.get("traceback", []))
+                            if tb:
+                                stderr_chunks.append(tb)
+                        elif mtype == "status" and content.get("execution_state") == "idle":
+                            break
+            except ws_exceptions.WebSocketException as exc:
+                status = _ws_handshake_status(exc)
+                if status in (401, 403):
+                    raise ColabAPIError(
+                        f"Colab runtime WebSocket rejected proxy token ({status}): {exc}",
+                        status_code=status,
+                        reason="PROXY_AUTH_EXPIRED",
+                    ) from exc
+                if status == 404:
+                    raise ColabAPIError(
+                        f"Colab runtime WebSocket returned 404 (expired token, dead kernel, or stopped runtime): {exc}",
+                        status_code=404,
+                        reason="PROXY_NOT_FOUND",
+                    ) from exc
+                raise ColabAPIError(
+                    f"Jupyter kernel WebSocket error: {exc}",
+                    status_code=status or 502,
+                    reason="WS_ERROR",
+                ) from exc
         finally:
             if created_ephemeral and kid:
                 try:
@@ -363,9 +426,15 @@ class LiveJupyterProxyProvider(JupyterProxyProvider):
         if resp.status_code >= 400:
             body = await resp.aread()
             await resp.aclose()
+            reason = (
+                "PROXY_AUTH_EXPIRED"
+                if resp.status_code in (401, 403)
+                else ("PROXY_NOT_FOUND" if resp.status_code == 404 else "")
+            )
             raise ColabAPIError(
                 f"Download failed ({resp.status_code}): {body.decode('utf-8', errors='replace')[:300]}",
                 status_code=resp.status_code,
+                reason=reason,
             )
 
         out_headers: dict[str, str] = {}

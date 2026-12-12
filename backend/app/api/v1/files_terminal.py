@@ -21,7 +21,7 @@ from app.models.entities import RuntimeRecord, User
 from app.models.schemas import FileEntryOut
 from app.providers.base import ColabAPIError
 from app.providers.registry import registry
-from app.services.monitor import build_runtime_connection
+from app.services.monitor import run_with_runtime_proxy_retry
 from app.services.terminal_bridge import bridge_terminal_websocket
 
 router = APIRouter(prefix="/api/v1", tags=["files-terminal"])
@@ -96,8 +96,7 @@ async def list_runtime_files(
 ) -> list[FileEntryOut]:
     rt = _get_ready_runtime(session, runtime_id)
     jupyter = registry.get_jupyter(rt.provider_mode)
-    conn = build_runtime_connection(rt)
-    items = await jupyter.list_files(conn, path=path)
+    items = await run_with_runtime_proxy_retry(session, rt, lambda c: jupyter.list_files(c, path=path))
     return [FileEntryOut(**i) for i in items]
 
 
@@ -110,8 +109,7 @@ async def mkdir_runtime_file(
 ) -> dict[str, str]:
     rt = _get_ready_runtime(session, runtime_id)
     jupyter = registry.get_jupyter(rt.provider_mode)
-    conn = build_runtime_connection(rt)
-    await jupyter.ensure_directory(conn, body.path)
+    await run_with_runtime_proxy_retry(session, rt, lambda c: jupyter.ensure_directory(c, body.path))
     return {"status": "created", "path": body.path}
 
 
@@ -125,7 +123,6 @@ async def upload_runtime_file(
 ) -> dict[str, object]:
     rt = _get_ready_runtime(session, runtime_id)
     jupyter = registry.get_jupyter(rt.provider_mode)
-    conn = build_runtime_connection(rt)
     filename = _sanitize_filename(file.filename, fallback="upload.bin")
     clean_dir = directory.strip().strip("/") or "content"
     if "\\" in clean_dir or any(seg == ".." for seg in clean_dir.split("/")):
@@ -133,7 +130,7 @@ async def upload_runtime_file(
     target_path = f"{clean_dir}/{filename}"
     max_bytes = max(1, get_settings().max_upload_size_mb) * 1024 * 1024
     data = await _read_upload_bounded(file, max_bytes)
-    await jupyter.upload_file(conn, target_path, data)
+    await run_with_runtime_proxy_retry(session, rt, lambda c: jupyter.upload_file(c, target_path, data))
     return {"status": "uploaded", "path": target_path, "size": len(data)}
 
 
@@ -146,8 +143,7 @@ async def delete_runtime_file(
 ) -> dict[str, str]:
     rt = _get_ready_runtime(session, runtime_id)
     jupyter = registry.get_jupyter(rt.provider_mode)
-    conn = build_runtime_connection(rt)
-    await jupyter.delete_file(conn, path)
+    await run_with_runtime_proxy_retry(session, rt, lambda c: jupyter.delete_file(c, path))
     return {"status": "deleted", "path": path}
 
 
@@ -160,10 +156,12 @@ async def download_runtime_file(
 ):
     with Session(get_engine()) as session:
         rt = _get_ready_runtime(session, runtime_id)
-        provider_mode = rt.provider_mode
-        conn = build_runtime_connection(rt)
-    jupyter = registry.get_jupyter(provider_mode)
-    status_code, headers, stream = await jupyter.download_file_stream(conn, path, range_header=range_header)
+        jupyter = registry.get_jupyter(rt.provider_mode)
+        status_code, headers, stream = await run_with_runtime_proxy_retry(
+            session,
+            rt,
+            lambda c: jupyter.download_file_stream(c, path, range_header=range_header),
+        )
     headers["Content-Disposition"] = build_content_disposition(path)
     return StreamingResponse(stream, status_code=status_code, headers=headers)
 

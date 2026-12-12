@@ -15,6 +15,7 @@ from app.core.events import shutdown_background_tasks
 from app.core.security import bootstrap_initial_admin, is_allowed_http_csrf
 from app.providers.base import ColabAPIError
 from app.providers.registry import registry
+from app.services.auth_service import restore_persisted_provider_mode
 from app.services.compute_units import run_compute_units_poll_pass
 from app.services.monitor import run_monitor_pass
 from app.services.recipes import recover_stale_recipe_sync_state, run_recipe_auto_sync_pass
@@ -222,6 +223,7 @@ async def lifespan(_app: FastAPI):
     init_db()
     with Session(get_engine()) as session:
         bootstrap_initial_admin(session)
+        restore_persisted_provider_mode(session)
         recover_stale_recipe_sync_state(session)
     await seed_demo_data_if_empty()
     tasks = [

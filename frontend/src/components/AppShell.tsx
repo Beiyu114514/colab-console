@@ -61,6 +61,7 @@ const GLOBAL_SSE_EVENTS = [
   "runtime_updated",
   "runtime_deleted",
   "runtime_lost",
+  "runtime_reset",
   "runtime_token_refreshed",
   "alert_triggered",
   "recipes_synced",

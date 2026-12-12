@@ -19,8 +19,14 @@ from app.providers.base import ColabAPIError, RuntimeConnection
 from app.providers.registry import registry
 from app.services import notebook_runner
 from app.services.alert_service import trigger_alert
-from app.services.monitor import build_runtime_connection, sample_runtime, sanitize_public_url
+from app.services.monitor import (
+    build_runtime_connection,
+    run_with_runtime_proxy_retry,
+    sample_runtime,
+    sanitize_public_url,
+)
 from app.services.scheduler import select_or_provision_runtime
+from app.services.token_refresher import refresh_single_runtime_token
 
 NOTEBOOK_RUNNER_SCRIPT = Path(notebook_runner.__file__).read_text(encoding="utf-8")
 
@@ -249,7 +255,7 @@ def _build_git_sync_script(
         {"wd": workdir, "repo": safe_repo, "branch": safe_branch, "sparse": safe_sparse}
     )
     return (
-        "import json, os, shutil, subprocess, sys\n"
+        "import json, os, shutil, subprocess, sys, tempfile\n"
         f"cfg = json.loads({cfg_json!r})\n"
         "wd = cfg['wd']\n"
         "repo = cfg['repo']\n"
@@ -264,24 +270,47 @@ def _build_git_sync_script(
         "    if check and r.returncode != 0:\n"
         "        sys.exit(r.returncode)\n"
         "    return r.returncode\n"
+        "def _merge_dir(src_dir, dst_dir):\n"
+        "    os.makedirs(dst_dir, exist_ok=True)\n"
+        "    for entry in os.listdir(src_dir):\n"
+        "        src = os.path.join(src_dir, entry)\n"
+        "        dst = os.path.join(dst_dir, entry)\n"
+        "        if not os.path.lexists(dst):\n"
+        "            shutil.move(src, dst)\n"
+        "        elif os.path.isdir(src) and not os.path.islink(src) and os.path.isdir(dst) and not os.path.islink(dst):\n"
+        "            _merge_dir(src, dst)\n"
+        "        elif not (os.path.isdir(dst) and not os.path.islink(dst)):\n"
+        "            os.unlink(dst)\n"
+        "            shutil.move(src, dst)\n"
         "if os.path.isdir(os.path.join(wd, '.git')):\n"
         "    if sparse:\n"
         "        _run(['git', '-C', wd, 'sparse-checkout', 'add', '--', *sparse], check=False)\n"
         "    _run(['git', '-C', wd, 'fetch', 'origin'])\n"
         "    _run(['git', '-C', wd, 'checkout', branch])\n"
         "    _run(['git', '-C', wd, 'pull', '--ff-only', 'origin', '--', branch])\n"
+        "elif not sparse and (not os.path.exists(wd) or (os.path.isdir(wd) and not os.listdir(wd))):\n"
+        "    _run(['git', 'clone', '--depth', '1', '--branch', branch, '--', repo, wd])\n"
         "else:\n"
-        "    cloned_sparse = False\n"
-        "    if sparse:\n"
-        "        rc = _run(['git', 'clone', '--depth', '1', '--filter=blob:none', '--no-checkout', '--branch', branch, '--', repo, wd], check=False)\n"
-        "        if rc == 0:\n"
-        "            rc2 = _run(['git', '-C', wd, 'sparse-checkout', 'set', '--no-cone', '--', *sparse], check=False)\n"
-        "            if rc2 == 0 and _run(['git', '-C', wd, 'checkout', branch], check=False) == 0:\n"
-        "                cloned_sparse = True\n"
-        "        if not cloned_sparse and os.path.exists(wd):\n"
-        "            shutil.rmtree(wd, ignore_errors=True)\n"
-        "    if not cloned_sparse:\n"
-        "        _run(['git', 'clone', '--depth', '1', '--branch', branch, '--', repo, wd])\n"
+        "    parent_dir = os.path.dirname(os.path.abspath(wd)) or '.'\n"
+        "    os.makedirs(parent_dir, exist_ok=True)\n"
+        "    stage = tempfile.mkdtemp(prefix='.git_sync_', dir=parent_dir)\n"
+        "    clone_dir = os.path.join(stage, 'repo')\n"
+        "    try:\n"
+        "        cloned_sparse = False\n"
+        "        if sparse:\n"
+        "            rc = _run(['git', 'clone', '--depth', '1', '--filter=blob:none', '--no-checkout', '--branch', branch, '--', repo, clone_dir], check=False)\n"
+        "            if rc == 0:\n"
+        "                rc2 = _run(['git', '-C', clone_dir, 'sparse-checkout', 'set', '--no-cone', '--', *sparse], check=False)\n"
+        "                if rc2 == 0 and _run(['git', '-C', clone_dir, 'checkout', branch], check=False) == 0:\n"
+        "                    cloned_sparse = True\n"
+        "            if not cloned_sparse and os.path.exists(clone_dir):\n"
+        "                shutil.rmtree(clone_dir, ignore_errors=True)\n"
+        "        if not cloned_sparse:\n"
+        "            _run(['git', 'clone', '--depth', '1', '--branch', branch, '--', repo, clone_dir])\n"
+        "        if os.path.isdir(clone_dir):\n"
+        "            _merge_dir(clone_dir, wd)\n"
+        "    finally:\n"
+        "        shutil.rmtree(stage, ignore_errors=True)\n"
     )
 
 
@@ -860,7 +889,6 @@ async def _execute_deployment_pipeline(deployment_id: str, restore_checkpoint: b
             return
 
         jupyter = registry.get_jupyter(rt.provider_mode)
-        conn = build_runtime_connection(rt)
         paths = _runtime_paths(rt.provider_mode, rt.resource_name, project.slug, dep.id)
 
         try:
@@ -868,17 +896,22 @@ async def _execute_deployment_pipeline(deployment_id: str, restore_checkpoint: b
                 dep.id,
                 f"[CONTROL] Scheduled on runtime {rt.display_name} ({rt.accelerator or 'CPU'}) -> {paths['os_workdir']}\n",
             )
-            await jupyter.ensure_directory(conn, paths["j_workdir"])
-            await jupyter.ensure_directory(conn, "tmp/colab_console")
+            await run_with_runtime_proxy_retry(
+                session, rt, lambda c: jupyter.ensure_directory(c, paths["j_workdir"])
+            )
+            await run_with_runtime_proxy_retry(
+                session, rt, lambda c: jupyter.ensure_directory(c, "tmp/colab_console")
+            )
 
             env_vars = vault.decrypt_json(project.enc_env_json) if project.enc_env_json else {}
 
             # 1. Code sync
             if project.source_type == "INLINE" and project.inline_script.strip():
-                await jupyter.upload_file(
-                    conn,
-                    f"{paths['j_workdir']}/main.py",
-                    project.inline_script.encode("utf-8"),
+                inline_bytes = project.inline_script.encode("utf-8")
+                await run_with_runtime_proxy_retry(
+                    session,
+                    rt,
+                    lambda c: jupyter.upload_file(c, f"{paths['j_workdir']}/main.py", inline_bytes),
                 )
                 await event_bus.publish_log_line(dep.id, "[SYNC] Uploaded inline script -> main.py\n")
             elif project.source_type == "GIT" and project.repo_url.strip():
@@ -906,7 +939,9 @@ async def _execute_deployment_pipeline(deployment_id: str, restore_checkpoint: b
                         project.branch,
                         sparse_paths=sparse_paths or None,
                     )
-                    res = await jupyter.execute_python(conn, git_code, timeout_seconds=120.0)
+                    res = await run_with_runtime_proxy_retry(
+                        session, rt, lambda c: jupyter.execute_python(c, git_code, timeout_seconds=120.0)
+                    )
                     if res.stdout:
                         await event_bus.publish_log_line(dep.id, res.stdout)
                     if res.exit_code != 0:
@@ -927,7 +962,9 @@ async def _execute_deployment_pipeline(deployment_id: str, restore_checkpoint: b
                     project.checkpoint_dir,
                     restore_src,
                 )
-                r_res = await jupyter.execute_python(conn, restore_code, timeout_seconds=60.0)
+                r_res = await run_with_runtime_proxy_retry(
+                    session, rt, lambda c: jupyter.execute_python(c, restore_code, timeout_seconds=60.0)
+                )
                 if r_res.stdout:
                     await event_bus.publish_log_line(dep.id, r_res.stdout)
                 if r_res.exit_code != 0:
@@ -937,8 +974,14 @@ async def _execute_deployment_pipeline(deployment_id: str, restore_checkpoint: b
                     )
 
             # 3. Upload runner_daemon.py, notebook_runner.py, and single-use cfg JSON
-            await jupyter.upload_file(conn, paths["j_daemon"], RUNNER_DAEMON_SCRIPT.encode("utf-8"))
-            await jupyter.upload_file(conn, paths["j_notebook_runner"], NOTEBOOK_RUNNER_SCRIPT.encode("utf-8"))
+            daemon_bytes = RUNNER_DAEMON_SCRIPT.encode("utf-8")
+            nb_runner_bytes = NOTEBOOK_RUNNER_SCRIPT.encode("utf-8")
+            await run_with_runtime_proxy_retry(
+                session, rt, lambda c: jupyter.upload_file(c, paths["j_daemon"], daemon_bytes)
+            )
+            await run_with_runtime_proxy_retry(
+                session, rt, lambda c: jupyter.upload_file(c, paths["j_notebook_runner"], nb_runner_bytes)
+            )
             cfg_payload = {
                 "deployment_id": dep.id,
                 "workdir": paths["os_workdir"],
@@ -952,10 +995,11 @@ async def _execute_deployment_pipeline(deployment_id: str, restore_checkpoint: b
                 "enable_tunnel": project.enable_tunnel,
                 "env_vars": env_vars,
             }
-            await jupyter.upload_file(
-                conn,
-                paths["j_cfg"],
-                json.dumps(cfg_payload, ensure_ascii=False).encode("utf-8"),
+            cfg_bytes = json.dumps(cfg_payload, ensure_ascii=False).encode("utf-8")
+            await run_with_runtime_proxy_retry(
+                session,
+                rt,
+                lambda c: jupyter.upload_file(c, paths["j_cfg"], cfg_bytes),
             )
 
             # 4. Launch detached runner_daemon
@@ -970,7 +1014,9 @@ async def _execute_deployment_pipeline(deployment_id: str, restore_checkpoint: b
                 "start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
                 "print(json.dumps({'pid': p.pid}))\n"
             )
-            launch_res = await jupyter.execute_python(conn, launch_code, timeout_seconds=30.0)
+            launch_res = await run_with_runtime_proxy_retry(
+                session, rt, lambda c: jupyter.execute_python(c, launch_code, timeout_seconds=30.0)
+            )
             if launch_res.exit_code != 0:
                 raise ColabAPIError(f"Failed to spawn runner daemon: {launch_res.stderr}", status_code=500)
 
@@ -1025,6 +1071,8 @@ async def read_deployment_log_chunk_from_connection(
     log_path: str,
     offset: int = 0,
     max_bytes: int = _MAX_LOG_CHUNK_BYTES,
+    *,
+    raise_proxy_error: bool = False,
 ) -> tuple[str, int]:
     jupyter = registry.get_jupyter(provider_mode)
     try:
@@ -1105,6 +1153,11 @@ async def read_deployment_log_chunk_from_connection(
     except ColabAPIError as exc:
         if exc.status_code == 416:
             return "", offset
+        if raise_proxy_error and (
+            exc.status_code in (401, 403)
+            or (exc.status_code == 404 and exc.reason != "JUPYTER_NOT_FOUND")
+        ):
+            raise
         return "", offset
 
 
@@ -1117,14 +1170,21 @@ async def read_deployment_log_chunk(
     rt = session.get(RuntimeRecord, dep.runtime_id)
     if not rt or rt.status == "DELETED":
         return "", offset
-    conn = build_runtime_connection(rt)
-    return await read_deployment_log_chunk_from_connection(
-        rt.provider_mode,
-        conn,
-        dep.log_path,
-        offset=offset,
-        max_bytes=max_bytes,
-    )
+    try:
+        return await run_with_runtime_proxy_retry(
+            session,
+            rt,
+            lambda c: read_deployment_log_chunk_from_connection(
+                rt.provider_mode,
+                c,
+                dep.log_path,
+                offset=offset,
+                max_bytes=max_bytes,
+                raise_proxy_error=True,
+            ),
+        )
+    except ColabAPIError:
+        return "", offset
 
 
 def ensure_log_tailer(deployment_id: str, start_offset: int = 0) -> None:
@@ -1150,12 +1210,43 @@ async def _tail_deployment_logs(deployment_id: str) -> None:
                 rt = session.get(RuntimeRecord, dep.runtime_id)
                 dep_status = dep.status
                 log_path = dep.log_path
-                conn_info = (rt.provider_mode, build_runtime_connection(rt)) if (rt and rt.status != "DELETED") else None
+                conn_info = (
+                    (rt.id, rt.provider_mode, build_runtime_connection(rt))
+                    if (rt and rt.status != "DELETED")
+                    else None
+                )
 
             if conn_info is not None:
-                text, new_offset = await read_deployment_log_chunk_from_connection(
-                    conn_info[0], conn_info[1], log_path, offset
-                )
+                rt_id, rt_mode, conn = conn_info
+                try:
+                    text, new_offset = await read_deployment_log_chunk_from_connection(
+                        rt_mode, conn, log_path, offset, raise_proxy_error=True
+                    )
+                except ColabAPIError as exc:
+                    new_conn: Optional[RuntimeConnection] = None
+                    with Session(get_engine()) as refresh_session:
+                        rt_ref = refresh_session.get(RuntimeRecord, rt_id)
+                        if rt_ref and rt_ref.status != "DELETED":
+                            rt_ref = await refresh_single_runtime_token(
+                                refresh_session,
+                                rt_ref,
+                                registry.get_control(rt_ref.provider_mode),
+                                rt_ref.provider_mode,
+                                failed_proxy_token=conn.proxy_token,
+                            )
+                            if rt_ref.status == "READY":
+                                new_conn = build_runtime_connection(rt_ref)
+                    if new_conn is not None and (
+                        exc.status_code != 404
+                        or new_conn.proxy_token != conn.proxy_token
+                        or new_conn.proxy_url != conn.proxy_url
+                    ):
+                        text, new_offset = await read_deployment_log_chunk_from_connection(
+                            rt_mode, new_conn, log_path, offset
+                        )
+                        conn_info = (rt_id, rt_mode, new_conn)
+                    else:
+                        text, new_offset = "", offset
             else:
                 text, new_offset = "", offset
 
@@ -1171,7 +1262,7 @@ async def _tail_deployment_logs(deployment_id: str) -> None:
             if dep_status in ("SUCCEEDED", "FAILED", "STOPPED", "LOST"):
                 if conn_info is not None:
                     final_text, final_offset = await read_deployment_log_chunk_from_connection(
-                        conn_info[0], conn_info[1], log_path, offset
+                        conn_info[1], conn_info[2], log_path, offset
                     )
                     if final_text:
                         _LOG_TAIL_OFFSETS[deployment_id] = final_offset
@@ -1188,7 +1279,6 @@ async def stop_deployment(session: Session, dep: Deployment) -> Deployment:
     rt = session.get(RuntimeRecord, dep.runtime_id)
     if rt and rt.status == "READY" and dep.pid:
         jupyter = registry.get_jupyter(rt.provider_mode)
-        conn = build_runtime_connection(rt)
         kill_code = (
             "import os, signal\n"
             f"pid = {int(dep.pid)}\n"
@@ -1201,7 +1291,9 @@ async def stop_deployment(session: Session, dep: Deployment) -> Deployment:
             "        pass\n"
         )
         try:
-            await jupyter.execute_python(conn, kill_code, timeout_seconds=10.0)
+            await run_with_runtime_proxy_retry(
+                session, rt, lambda c: jupyter.execute_python(c, kill_code, timeout_seconds=10.0)
+            )
         except Exception:
             pass
 
@@ -1237,7 +1329,6 @@ async def sync_deployment_checkpoint(session: Session, dep: Deployment) -> dict[
         raise ColabAPIError("Project has no checkpoint_dir configured.", status_code=400)
 
     jupyter = registry.get_jupyter(rt.provider_mode)
-    conn = build_runtime_connection(rt)
     target = _resolve_checkpoint_target(
         project.checkpoint_target_uri,
         rt.provider_mode,
@@ -1245,7 +1336,9 @@ async def sync_deployment_checkpoint(session: Session, dep: Deployment) -> dict[
         project.slug,
     )
     sync_code = _build_checkpoint_sync_script(dep.workdir, project.checkpoint_dir, target)
-    res = await jupyter.execute_python(conn, sync_code, timeout_seconds=120.0)
+    res = await run_with_runtime_proxy_retry(
+        session, rt, lambda c: jupyter.execute_python(c, sync_code, timeout_seconds=120.0)
+    )
     if res.exit_code != 0:
         raise ColabAPIError(f"Checkpoint sync failed: {res.stderr or res.stdout}", status_code=500)
 
